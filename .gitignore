@@ -1,0 +1,33 @@
+# Build outputs
+build/
+obj_dir/
+obj_*/
+
+# Verilator generated files
+*.vcd
+*.fst
+*.vvp
+*.o
+*.a
+*.d
+*.bin
+*.hex
+
+# macOS
+.DS_Store
+._*
+
+# Editors and temporary files
+.vscode/
+.idea/
+*.swp
+*.tmp
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local secrets
+.env
+.env.*
+!.env.example
