@@ -10,7 +10,8 @@ module x86_sequencer16 #(parameter string ROM_FILE = "reset_rom.hex")(
     output logic        unsupported_instruction,
     output logic [7:0]  unsupported_byte,
     output logic        fetch_fault,
-    output wire         halted
+    output wire         halted,
+    output wire [15:0]  flags
 );
 
     logic [23:0] instruction_bytes;
@@ -40,6 +41,8 @@ module x86_sequencer16 #(parameter string ROM_FILE = "reset_rom.hex")(
         .instruction_length(),
         .immediate(),
         .is_mov_r16_imm16(),
+        .is_add_ax_imm16(),
+        .is_sub_ax_imm16(),
         .is_hlt(),
         .destination_register()
     );
@@ -59,7 +62,8 @@ module x86_sequencer16 #(parameter string ROM_FILE = "reset_rom.hex")(
         .cs_base(cs_base),
         .fetch_physical_address(fetch_physical_address),
         .halted(halted),
-        .gpr()
+        .gpr(),
+        .flags(flags)
     );
 
     always_ff @(posedge clk) begin
