@@ -30,6 +30,8 @@ module x86_gpr16_tb;
         .byte_count(byte_count),
         .decoded(decoded),
         .is_mov_r16_imm16(is_mov),
+        .is_add_ax_imm16(),
+        .is_sub_ax_imm16(),
         .is_hlt(is_hlt),
         .need_more_bytes(need_more),
         .unsupported_opcode(unsupported),
@@ -50,7 +52,8 @@ module x86_gpr16_tb;
         .cs_base(cs_base),
         .fetch_physical_address(fetch_address),
         .halted(halted),
-        .gpr(gpr)
+        .gpr(gpr),
+        .flags()
     );
 
     always #5 clk = ~clk;

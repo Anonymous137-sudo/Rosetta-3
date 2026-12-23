@@ -40,6 +40,8 @@ module x86_decode16_tb;
         .byte_count(byte_count),
         .decoded(decoded),
         .is_mov_r16_imm16(),
+        .is_add_ax_imm16(),
+        .is_sub_ax_imm16(),
         .is_hlt(),
         .need_more_bytes(need_more_bytes),
         .unsupported_opcode(unsupported_opcode),

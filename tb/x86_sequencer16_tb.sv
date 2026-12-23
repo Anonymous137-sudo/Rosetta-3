@@ -30,7 +30,8 @@ module x86_sequencer16_tb;
         .unsupported_instruction(unsupported),
         .unsupported_byte(),
         .fetch_fault(fetch_fault),
-        .halted(halted)
+        .halted(halted),
+        .flags()
     );
 
     x86_sequencer16 #(.ROM_FILE("unsupported_rom.hex")) nop_core (
@@ -45,7 +46,8 @@ module x86_sequencer16_tb;
         .unsupported_instruction(nop_unsupported),
         .unsupported_byte(nop_unsupported_byte),
         .fetch_fault(nop_fetch_fault),
-        .halted(nop_halted)
+        .halted(nop_halted),
+        .flags()
     );
 
     always #5 clk = ~clk;

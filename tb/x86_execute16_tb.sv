@@ -33,7 +33,8 @@ module x86_execute16_tb;
         .cs_base(cs_base),
         .fetch_physical_address(fetch_physical_address),
         .halted(),
-        .gpr()
+        .gpr(),
+        .flags()
     );
 
     x86_reset_rom reset_rom (
