@@ -67,8 +67,8 @@ The intention is to build a technically credible foundation rather than announce
 - [x] Scalar arithmetic and logical operations
 - [x] Initial memory subsystem
 - [x] Hybrid execution infrastructure
-- [ ] General ModR/M decoding and effective address generation
-- [ ] Stack operations
+- [x] General ModR/M decoding and effective address generation
+- [x] Stack operations
 - [ ] Branching and control flow
 - [ ] Extended integer instruction support
 - [ ] Architectural exceptions and interrupts
