@@ -889,4 +889,82 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    import performance
+
+    parser = argparse.ArgumentParser(
+        description="Rosetta 3 staged validation"
+    )
+
+    mode = parser.add_mutually_exclusive_group()
+
+    mode.add_argument(
+        "--r3-010",
+        action="store_true",
+        help="R3-010 memory regression",
+    )
+
+    mode.add_argument(
+        "--opt-001",
+        action="store_true",
+        help="R3-010A performance baseline",
+    )
+
+    mode.add_argument(
+        "--profile-systemc",
+        action="store_true",
+        help="Profile simulation advancement and observation",
+    )
+
+    mode.add_argument(
+        "--compiler-experiment",
+        choices=performance.OPT_LEVELS,
+    )
+
+    mode.add_argument(
+        "--opt-002",
+        action="store_true",
+        help="R3-010B structural RTL comparison",
+    )
+    mode.add_argument("--r3-010c",action="store_true",help=("R3-010C structural adoption," "Verilator and native ARM64 optimization"),)
+
+    mode.add_argument("--r3-010d", nargs="?", const="all",
+                      choices=("all", "precision", "native", "hybrid"),
+                      help="R3-010D full campaign or profile-only correctness run")
+    mode.add_argument("--r3-011", action="store_true", help="16-bit ModR/M MOV campaign")
+    args = parser.parse_args()
+
+    if args.r3_011:
+        import validate_modrm
+        validate_modrm.run(sys.modules[__name__])
+
+    elif args.r3_010d:
+        import validate_hybrid
+        validate_hybrid.run(sys.modules[__name__], args.r3_010d)
+
+    elif args.r3_010c:
+        import validate_native
+
+        validate_native.run(
+            sys.modules[__name__]
+        )
+
+    elif args.opt_002:
+        import validate_structural
+
+        validate_structural.run(
+            sys.modules[__name__]
+        )
+
+    elif not any(vars(args).values()):
+        main()
+
+    else:
+        import validate_memory
+
+        validate_memory.run(
+            sys.modules[__name__],
+            level=args.compiler_experiment or "O3",
+            profiling=args.profile_systemc,
+            legacy=args.r3_010,
+        )

@@ -1,0 +1,30 @@
+{
+  "reference": "r3_010c.c4h8dxb8",
+  "variant": "compiler_ThinLTO",
+  "flags": [
+    "-O3",
+    "-flto=thin"
+  ],
+  "rtl": {
+    "x86_alu16.sv": {
+      "source": "rtl/x86_alu16.sv",
+      "sha256": "2547cbd0ac1c8bd22f2779b8591cadf0334bd28a47fb7275068abaadb36ed6cf"
+    },
+    "x86_decode16.sv": {
+      "source": "rtl/x86_decode16.sv",
+      "sha256": "943597860915d23c0e483d807a63e15d1f6144504eff640ac4f56927c0d605b1"
+    },
+    "x86_memory_decode16.sv": {
+      "source": "rtl/x86_memory_decode16.sv",
+      "sha256": "2ca75151de4506e42615e1b73b73e636a1b941a2cbbdf271193ab9eb77d0c334"
+    },
+    "x86_retire16.sv": {
+      "source": "sim/candidates/gpr/x86_retire16.sv",
+      "sha256": "88f86241eea3596f2f7f39ba3cc40c94a28326488abb81688ff3d571668bfcb2"
+    },
+    "x86_bus16.sv": {
+      "source": "sim/candidates/transaction/x86_bus16.sv",
+      "sha256": "8129c88de1dd43a5dc3402b451e51cde6d92b48c060e54af05f92104114d80c4"
+    }
+  }
+}
