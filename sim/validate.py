@@ -931,12 +931,23 @@ if __name__ == "__main__":
     mode.add_argument("--r3-010d", nargs="?", const="all",
                       choices=("all", "precision", "native", "hybrid"),
                       help="R3-010D full campaign or profile-only correctness run")
+    mode.add_argument("--r3-012",action="store_true",help="16-bit register stack campaign",)
     mode.add_argument("--r3-011", action="store_true", help="16-bit ModR/M MOV campaign")
     args = parser.parse_args()
 
-    if args.r3_011:
+    if args.r3_012:
+        import validate_stack
+
+        validate_stack.run(
+            sys.modules[__name__]
+        )
+
+    elif args.r3_011:
         import validate_modrm
-        validate_modrm.run(sys.modules[__name__])
+
+        validate_modrm.run(
+            sys.modules[__name__]
+        )
 
     elif args.r3_010d:
         import validate_hybrid
