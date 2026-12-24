@@ -118,6 +118,4 @@ GitHub Issues may also be used for constructive technical discussions and reprod
 
 ---
 
-**One architectural milestone at a time.**
-
-Let's see how far we can take this. 🚀
+# LETS HOPE FOR THE BEST BRODIES !!!!!!!!!!!!
