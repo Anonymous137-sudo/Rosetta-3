@@ -19,17 +19,20 @@ static void check(bool ok, const char* what) {
 struct Platform final : sc_module {
     r3::Bridge bus;
     sc_event_queue events{"events"};
-    const bool reset_test;
+    const bool reset_test, irq_test;
+#if SC_VERSION_MAJOR < 3
     SC_HAS_PROCESS(Platform);
+#endif
     Platform(sc_module_name name, const r3::Configuration& c,
              Tick q, bool fast, const std::string& test)
         : sc_module(name),
           bus(c.image,c.latency,c.ram_size,q,fast,option("R3_PROFILE","0")=="1"),
-          reset_test(test=="reset") {
+          reset_test(test=="reset"), irq_test(test=="irq") {
         SC_METHOD(deliver);
         sensitive << events.default_event();
         dont_initialize();
         if (test=="boundary") bus.schedule={bus.window-1,bus.window,bus.window+1};
+        else if (irq_test) bus.schedule={std::stoull(option("R3_IRQ_PS","0"))};
         else if (reset_test) bus.schedule={std::stoull(option("R3_RESET_PS","0"))};
         else check(test=="none","Unknown event test");
         for (auto t : bus.schedule) {
@@ -43,6 +46,7 @@ struct Platform final : sc_module {
         check(t==sc_time_stamp().value(),"Wrong event timestamp");
         // No rising edge at or after this event can have been serviced.
         check(bus.calls == (t+5999)/10000,"CPU ran ahead of event");
+        if (irq_test) bus.inject_irq = true;
         if (reset_test) {
             check(t%10000==0,"Unaligned platform reset");
             const auto kind=option("R3_RESET_KIND","write");

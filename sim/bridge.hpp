@@ -13,7 +13,7 @@ struct Bridge {
     Tick last = 0, deadline, entries = 0, barriers = 0, service_ns = 0, sync_ns = 0;
     Tick calls = 0, markers = 0;
     std::vector<Tick> schedule;
-    bool inject_reset = false;
+    bool inject_reset = false, inject_irq = false;
 
     Bridge(const std::string& image, unsigned latency, std::size_t size,
            Tick quantum, bool fast, bool timed)

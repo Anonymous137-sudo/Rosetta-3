@@ -58,6 +58,13 @@ public:
         }
     }
 
+    void load_ram(const char* path) {
+        std::ifstream input(path, std::ios::binary);
+        if (!input.read(reinterpret_cast<char*>(ram_.data()), ram_.size()) ||
+            input.peek() != std::char_traits<char>::eof())
+            throw std::runtime_error("Incorrect RAM fixture size");
+    }
+
     void initialize_ram(
         std::uint32_t address,
         std::uint8_t value
@@ -258,6 +265,9 @@ public:
         }
     }
 
+    // Test injection counts word responses only. A rejected write never
+    // reaches complete_write, even when earlier words have committed.
+    unsigned fault_word = 0, word_count = 0;
     std::ofstream journal;
     bool producing(const MemoryRequest& r) const {
         return pending_ ? remaining_ == 1 :
@@ -346,6 +356,8 @@ public:
 
             if (remaining_ == 0) {
                 response = storage.evaluate(saved_);
+                if (fault_word && saved_.enables == 3 && ++word_count == fault_word)
+                    response.fault = true;
             }
         }
     }
