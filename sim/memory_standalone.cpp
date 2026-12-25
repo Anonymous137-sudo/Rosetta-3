@@ -113,9 +113,14 @@ public:
         state.fetch_fault = cpu_.fetch_fault;
         state.data_fault = cpu_.data_fault;
         state.segment_fault = cpu_.segment_fault;
+        state.divide_error = cpu_.divide_error;
 
         state.pending = cpu_.transaction_pending;
 
+        state.ss_selector = cpu_.ss_selector;
+        state.ss_base = cpu_.ss_base;
+        state.ss_limit = cpu_.ss_limit;
+        state.ds_limit = cpu_.ds_limit;
         return state;
     }
 

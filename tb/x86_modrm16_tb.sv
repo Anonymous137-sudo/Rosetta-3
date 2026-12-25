@@ -32,7 +32,7 @@ module x86_modrm16_tb;
         .eip(ip), .cs_selector(cs), .cs_base(csb), .ds_selector(ds), .ds_base(dsb),
         .ds_limit(dsl), .ss_selector(ss), .ss_base(ssb), .ss_limit(ssl),
         .fetch_physical_address(fetch), .commit_pulse(commit), .halted(halt),
-        .unsupported_instruction(bad), .unsupported_byte(), .transaction_pending(pending),
+        .unsupported_instruction(bad), .unsupported_byte(), .divide_error(), .transaction_pending(pending),
         .fetch_fault(ff), .data_fault(df), .segment_fault(sf));
 
     task automatic tick;

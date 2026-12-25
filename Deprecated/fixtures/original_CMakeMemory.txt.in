@@ -1,0 +1,111 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(
+    Rosetta3Memory
+    LANGUAGES CXX
+)
+
+if(NOT APPLE)
+    message(FATAL_ERROR "Native macOS is required")
+endif()
+
+if(NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
+    message(FATAL_ERROR "Native arm64 is required")
+endif()
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+include(CheckCXXCompilerFlag)
+set(R3_OPT_LEVEL "O3" CACHE STRING "Optimization level for the memory backends")
+set(R3_SUPPORTED_OPT_LEVELS O1 O2 O3 Os Oz)
+if(NOT R3_OPT_LEVEL IN_LIST R3_SUPPORTED_OPT_LEVELS)
+    message(FATAL_ERROR "Unknown optimization level ${R3_OPT_LEVEL}")
+endif()
+check_cxx_compiler_flag("-${R3_OPT_LEVEL}" R3_SUPPORTS_${R3_OPT_LEVEL})
+if(NOT R3_SUPPORTS_${R3_OPT_LEVEL})
+    message(FATAL_ERROR "Compiler rejected -${R3_OPT_LEVEL}")
+endif()
+set(CMAKE_CXX_FLAGS_RELEASE "-${R3_OPT_LEVEL} -DNDEBUG")
+option(R3_PROFILE_TIMING "Measure individual simulation phases" OFF)
+if(R3_PROFILE_TIMING)
+    add_compile_definitions(R3_PROFILE_TIMING=1)
+endif()
+
+find_package(
+    verilator
+    REQUIRED
+    HINTS "$ENV{VERILATOR_ROOT}"
+)
+
+set(
+    R3_MEMORY_RTL
+    "${CMAKE_CURRENT_SOURCE_DIR}/x86_alu16.sv"
+    "${CMAKE_CURRENT_SOURCE_DIR}/x86_decode16.sv"
+    "${CMAKE_CURRENT_SOURCE_DIR}/x86_memory_decode16.sv"
+    "${CMAKE_CURRENT_SOURCE_DIR}/x86_retire16.sv"
+    "${CMAKE_CURRENT_SOURCE_DIR}/x86_bus16.sv"
+)
+
+set(
+    R3_ARGUMENTS
+    --timescale-override
+    1ns/1ps
+    --pins-bv
+    65
+    --report-unoptflat
+)
+
+if(R3_BACKEND STREQUAL "systemc")
+
+    find_package(SystemCLanguage CONFIG REQUIRED)
+
+    if(DEFINED SystemC_CXX_STANDARD)
+        if(NOT SystemC_CXX_STANDARD EQUAL 17)
+            message(FATAL_ERROR "Expected C++17 SystemC ABI")
+        endif()
+    endif()
+
+    add_executable(
+        r3_memory_systemc
+        memory_systemc.cpp
+    )
+
+    target_link_libraries(
+        r3_memory_systemc
+        PRIVATE
+        SystemC::systemc
+    )
+
+    verilate(
+        r3_memory_systemc
+        SYSTEMC
+        PREFIX Vx86_bus16
+        TOP_MODULE x86_bus16
+        SOURCES ${R3_MEMORY_RTL}
+        VERILATOR_ARGS ${R3_ARGUMENTS}
+    )
+
+elseif(R3_BACKEND STREQUAL "standalone")
+
+    add_executable(
+        r3_memory_standalone
+        memory_standalone.cpp
+    )
+
+    verilate(
+        r3_memory_standalone
+        PREFIX Vx86_bus16
+        TOP_MODULE x86_bus16
+        SOURCES ${R3_MEMORY_RTL}
+        VERILATOR_ARGS ${R3_ARGUMENTS}
+    )
+
+else()
+
+    message(FATAL_ERROR "Unknown R3-010 backend")
+
+endif()

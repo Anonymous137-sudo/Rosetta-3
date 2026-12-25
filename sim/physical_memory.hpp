@@ -71,6 +71,23 @@ public:
         return ram_.at(address);
     }
 
+    bool direct = false;
+    mutable std::uint64_t direct_checks = 0;
+    std::uint64_t direct_stores = 0;
+
+    // RAM is permanently read/write. No cached pointer survives a call.
+    bool eligible(const MemoryRequest& r) const {
+        return direct && r.enables >= 1 && r.enables <= 3 &&
+            std::uint64_t(r.address) + ((r.enables & 2u) != 0) < ram_.size();
+    }
+
+    void snapshot(const std::string& path) const {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(ram_.data()), ram_.size());
+        out.close();
+        if (!out) throw std::runtime_error("RAM snapshot failed");
+    }
+
     MemoryResponse evaluate(const MemoryRequest& request) const
     {
         MemoryResponse response;
@@ -80,6 +97,16 @@ public:
 
         if (request.enables == 0 || request.enables > 3) {
             response.fault = true;
+            return response;
+        }
+
+        if (eligible(request)) {
+            ++direct_checks;
+            if (!request.write) {
+                const auto* p = ram_.data() + request.address;
+                if (request.enables & 1) response.rdata = p[0];
+                if (request.enables & 2) response.rdata |= std::uint16_t(p[1]) << 8;
+            }
             return response;
         }
 
@@ -131,6 +158,13 @@ public:
 
     void complete_write(const MemoryRequest& request)
     {
+        if (request.write && eligible(request)) {
+            auto* p = ram_.data() + request.address;
+            if (request.enables & 1) p[0] = std::uint8_t(request.wdata);
+            if (request.enables & 2) p[1] = std::uint8_t(request.wdata >> 8);
+            ++direct_stores;
+            return;
+        }
         if (!request.write || evaluate(request).fault) {
             throw std::runtime_error("Invalid write completion");
         }
@@ -224,12 +258,32 @@ public:
         }
     }
 
+    std::ofstream journal;
+    bool producing(const MemoryRequest& r) const {
+        return pending_ ? remaining_ == 1 :
+            (response.ready && r.valid && latency_ == 1);
+    }
+
     void rising_edge(
         bool reset,
         const MemoryRequest& request
     )
     {
         ++statistics.rising_edges;
+        if (journal.is_open()) {
+            const auto& r = pending_ ? saved_ : request;
+            const char kind = reset ? (pending_ ? 'X' : 'R') :
+                response.valid ? 'C' :
+                (!pending_ && response.ready && request.valid ? 'A' : '-');
+            if (kind != '-') {
+                journal << statistics.rising_edges << ',' << kind;
+                if (kind != 'R')
+                    journal << ',' << r.address << ',' << r.write << ','
+                            << unsigned(r.enables) << ',' << r.wdata;
+                if (kind == 'C') journal << ',' << response.fault << ',' << response.rdata;
+                journal << '\n';
+            }
+        }
         
         if (reset) {
             if (pending_) {

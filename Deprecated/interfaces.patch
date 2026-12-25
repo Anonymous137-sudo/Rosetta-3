@@ -1,0 +1,165 @@
+--- a/sim/r3e/hybrid_cpu.cpp
++++ b/sim/r3e/hybrid_cpu.cpp
+@@ -128,7 +128,6 @@
+         state.fetch_fault = cpu_.fetch_fault;
+         state.data_fault = cpu_.data_fault;
+         state.segment_fault = cpu_.segment_fault;
+-        state.divide_error = cpu_.divide_error;
+ 
+         state.pending = cpu_.transaction_pending;
+ 
+--- a/sim/r3e/memory_standalone.cpp
++++ b/sim/r3e/memory_standalone.cpp
+@@ -113,7 +113,6 @@
+         state.fetch_fault = cpu_.fetch_fault;
+         state.data_fault = cpu_.data_fault;
+         state.segment_fault = cpu_.segment_fault;
+-        state.divide_error = cpu_.divide_error;
+ 
+         state.pending = cpu_.transaction_pending;
+ 
+--- a/sim/r3e/memory_systemc.cpp
++++ b/sim/r3e/memory_systemc.cpp
+@@ -132,7 +132,6 @@
+     sc_core::sc_signal<bool> fetch_fault;
+     sc_core::sc_signal<bool> data_fault;
+     sc_core::sc_signal<bool> segment_fault;
+-    sc_core::sc_signal<bool> divide_error;
+     sc_core::sc_signal<bool> pending;
+ 
+     Vx86_bus16 cpu;
+@@ -196,7 +195,6 @@
+         cpu.fetch_fault(fetch_fault);
+         cpu.data_fault(data_fault);
+         cpu.segment_fault(segment_fault);
+-        cpu.divide_error(divide_error);
+ 
+         cpu.transaction_pending(pending);
+ 
+@@ -275,7 +273,6 @@
+         state.fetch_fault = fetch_fault.read();
+         state.data_fault = data_fault.read();
+         state.segment_fault = segment_fault.read();
+-        state.divide_error = divide_error.read();
+ 
+         state.pending = pending.read();
+ 
+--- a/sim/r3f/memory_sim.hpp
++++ b/sim/r3f/memory_sim.hpp
+@@ -45,7 +45,6 @@
+     bool fetch_fault{};
+     bool data_fault{};
+     bool segment_fault{};
+-    bool divide_error{};
+     bool pending{};
+ };
+ 
+@@ -236,7 +235,7 @@
+         << "rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,"
+         << "flags,eip,cs,cs_base,ds,ds_base,fetch,"
+         << "commit,halted,unsupported,unsupported_byte,"
+-        << "fetch_fault,data_fault,segment_fault,divide_error,pending,"
++        << "fetch_fault,data_fault,segment_fault,pending,"
+         << "accepted,completed,writes,faults,cancelled,"
+         << "ram201,ram202,ram203,ram204,ram301,ram302\n";
+ }
+@@ -275,7 +274,6 @@
+         << ',' << state.fetch_fault
+         << ',' << state.data_fault
+         << ',' << state.segment_fault
+-        << ',' << state.divide_error
+         << ',' << state.pending;
+ 
+     const auto& stats = memory.statistics;
+@@ -417,14 +415,14 @@
+             );
+             was_halted = sample.halted;
+             was_stopped = sample.unsupported || sample.fetch_fault ||
+-                          sample.data_fault || sample.segment_fault || sample.divide_error;
++                          sample.data_fault || sample.segment_fault;
+ 
+             if (sample.commit) {
+                 ++commits;
+             }
+ 
+             if (trace_enabled) {
+-                // Check segment state on every trace edge.
++                // Preserve the original 37-column CSV and check new state on every trace edge.
+                 if (sample.ss_selector || sample.ss_base != R3_EXPECT_SS_BASE || sample.ss_limit != 0xffff ||
+                     sample.ds_limit != 0xffff || sample.ds || sample.ds_base)
+                     throw std::runtime_error("Unexpected DS/SS state");
+@@ -442,7 +440,7 @@
+                 sample.unsupported ||
+                 sample.fetch_fault ||
+                 sample.data_fault ||
+-                sample.segment_fault || sample.divide_error) {
++                sample.segment_fault) {
+                 terminated = true;
+                 break;
+             }
+--- a/tb/r3_011/x86_memory16_tb.sv
++++ b/tb/r3_011/x86_memory16_tb.sv
+@@ -105,7 +105,7 @@
+         .data_fault(data_fault),
+         .segment_fault(segment_fault),
+ 
+-        .divide_error(), .transaction_pending(pending)
++        .transaction_pending(pending)
+     );
+ 
+     task automatic sample_cycle;
+--- a/tb/r3_012/x86_stack16_tb.sv
++++ b/tb/r3_012/x86_stack16_tb.sv
+@@ -26,7 +26,7 @@
+         .eip(ip), .cs_selector(cs), .cs_base(csb), .ds_selector(ds), .ds_base(dsb),
+         .ds_limit(dsl), .ss_selector(ss), .ss_base(ssb), .ss_limit(ssl),
+         .fetch_physical_address(fetch), .commit_pulse(commit), .halted(halt),
+-        .unsupported_instruction(bad), .unsupported_byte(), .divide_error(), .transaction_pending(pending),
++        .unsupported_instruction(bad), .unsupported_byte(), .transaction_pending(pending),
+         .fetch_fault(ff), .data_fault(df), .segment_fault(sf));
+ 
+     task automatic tick;
+--- a/tb/r3_012/x86_stack_lifo_tb.sv
++++ b/tb/r3_012/x86_stack_lifo_tb.sv
+@@ -27,7 +27,7 @@
+         .eip(ip), .cs_selector(cs), .cs_base(csb), .ds_selector(ds), .ds_base(dsb),
+         .ds_limit(dsl), .ss_selector(ss), .ss_base(ssb), .ss_limit(ssl),
+         .fetch_physical_address(fetch), .commit_pulse(commit), .halted(halt),
+-        .unsupported_instruction(bad), .unsupported_byte(), .divide_error(), .transaction_pending(pending),
++        .unsupported_instruction(bad), .unsupported_byte(), .transaction_pending(pending),
+         .fetch_fault(ff), .data_fault(df), .segment_fault(sf));
+ 
+     task automatic tick;
+--- a/tb/r3_013/x86_flow_fault_tb.sv
++++ b/tb/r3_013/x86_flow_fault_tb.sv
+@@ -28,7 +28,7 @@
+         .eip(ip), .cs_selector(cs), .cs_base(csb), .ds_selector(ds), .ds_base(dsb),
+         .ds_limit(dsl), .ss_selector(ss), .ss_base(ssb), .ss_limit(ssl),
+         .fetch_physical_address(fetch), .commit_pulse(commit), .halted(halt),
+-        .unsupported_instruction(bad), .unsupported_byte(), .divide_error(), .transaction_pending(pending),
++        .unsupported_instruction(bad), .unsupported_byte(), .transaction_pending(pending),
+         .fetch_fault(ff), .data_fault(df), .segment_fault(sf));
+ 
+     task automatic tick;
+--- a/tb/r3_013/x86_near_tb.sv
++++ b/tb/r3_013/x86_near_tb.sv
+@@ -28,7 +28,7 @@
+         .eip(ip), .cs_selector(cs), .cs_base(csb), .ds_selector(ds), .ds_base(dsb),
+         .ds_limit(dsl), .ss_selector(ss), .ss_base(ssb), .ss_limit(ssl),
+         .fetch_physical_address(fetch), .commit_pulse(commit), .halted(halt),
+-        .unsupported_instruction(bad), .unsupported_byte(), .divide_error(), .transaction_pending(pending),
++        .unsupported_instruction(bad), .unsupported_byte(), .transaction_pending(pending),
+         .fetch_fault(ff), .data_fault(df), .segment_fault(sf));
+ 
+     task automatic tick;
+--- a/tb/x86_modrm16_tb.sv
++++ b/tb/x86_modrm16_tb.sv
+@@ -32,7 +32,7 @@
+         .eip(ip), .cs_selector(cs), .cs_base(csb), .ds_selector(ds), .ds_base(dsb),
+         .ds_limit(dsl), .ss_selector(ss), .ss_base(ssb), .ss_limit(ssl),
+         .fetch_physical_address(fetch), .commit_pulse(commit), .halted(halt),
+-        .unsupported_instruction(bad), .unsupported_byte(), .divide_error(), .transaction_pending(pending),
++        .unsupported_instruction(bad), .unsupported_byte(), .transaction_pending(pending),
+         .fetch_fault(ff), .data_fault(df), .segment_fault(sf));
+ 
+     task automatic tick;

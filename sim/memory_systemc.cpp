@@ -116,6 +116,10 @@ public:
     sc_core::sc_signal<std::uint32_t> cs_base;
     sc_core::sc_signal<std::uint32_t> ds;
     sc_core::sc_signal<std::uint32_t> ds_base;
+    sc_core::sc_signal<std::uint32_t> ss_selector;
+    sc_core::sc_signal<std::uint32_t> ss_base;
+    sc_core::sc_signal<std::uint32_t> ss_limit;
+    sc_core::sc_signal<std::uint32_t> ds_limit;
 
     sc_core::sc_signal<std::uint32_t> fetch;
 
@@ -128,6 +132,7 @@ public:
     sc_core::sc_signal<bool> fetch_fault;
     sc_core::sc_signal<bool> data_fault;
     sc_core::sc_signal<bool> segment_fault;
+    sc_core::sc_signal<bool> divide_error;
     sc_core::sc_signal<bool> pending;
 
     Vx86_bus16 cpu;
@@ -175,6 +180,10 @@ public:
 
         cpu.ds_selector(ds);
         cpu.ds_base(ds_base);
+        cpu.ss_selector(ss_selector);
+        cpu.ss_base(ss_base);
+        cpu.ss_limit(ss_limit);
+        cpu.ds_limit(ds_limit);
 
         cpu.fetch_physical_address(fetch);
 
@@ -187,6 +196,7 @@ public:
         cpu.fetch_fault(fetch_fault);
         cpu.data_fault(data_fault);
         cpu.segment_fault(segment_fault);
+        cpu.divide_error(divide_error);
 
         cpu.transaction_pending(pending);
 
@@ -265,9 +275,14 @@ public:
         state.fetch_fault = fetch_fault.read();
         state.data_fault = data_fault.read();
         state.segment_fault = segment_fault.read();
+        state.divide_error = divide_error.read();
 
         state.pending = pending.read();
 
+        state.ss_selector = ss_selector.read();
+        state.ss_base = ss_base.read();
+        state.ss_limit = ss_limit.read();
+        state.ds_limit = ds_limit.read();
         return state;
     }
 };

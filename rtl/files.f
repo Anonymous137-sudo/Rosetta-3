@@ -1,0 +1,11 @@
+x86_alu16.sv
+x86_decode16.sv
+x86_memory_decode16.sv
+x86_modrm16.sv
+x86_agu16.sv
+x86_flow16.sv
+x86_integer16_pkg.sv
+x86_integer_decode16.sv
+x86_integer16.sv
+x86_retire16.sv
+x86_bus16.sv

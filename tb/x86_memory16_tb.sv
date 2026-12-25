@@ -91,7 +91,7 @@ module x86_memory16_tb;
         .cs_base(cs_base),
 
         .ds_selector(ds_selector),
-        .ds_base(ds_base),
+        .ds_base(ds_base), .ds_limit(), .ss_selector(), .ss_base(), .ss_limit(),
 
         .fetch_physical_address(fetch_address),
 
@@ -105,7 +105,7 @@ module x86_memory16_tb;
         .data_fault(data_fault),
         .segment_fault(segment_fault),
 
-        .transaction_pending(pending)
+        .divide_error(), .transaction_pending(pending)
     );
 
     task automatic sample_cycle;

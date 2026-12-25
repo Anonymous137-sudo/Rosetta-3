@@ -4,6 +4,11 @@
 #include "performance.hpp"
 
 #include <array>
+#include <cstdlib>
+
+#ifndef R3_EXPECT_SS_BASE
+#define R3_EXPECT_SS_BASE 0u
+#endif
 #include <chrono>
 #include <cstdint>
 #include <fstream>
@@ -27,6 +32,7 @@ struct Sample {
 
     std::uint32_t ds{};
     std::uint32_t ds_base{};
+    std::uint32_t ss_selector{}, ss_base{}, ss_limit{}, ds_limit{};
 
     std::uint32_t fetch{};
 
@@ -39,6 +45,7 @@ struct Sample {
     bool fetch_fault{};
     bool data_fault{};
     bool segment_fault{};
+    bool divide_error{};
     bool pending{};
 };
 
@@ -90,9 +97,10 @@ inline void initialize(PhysicalMemory& memory)
     memory.initialize_ram(0x202, 0x7F);
 }
 
-inline void memory_unit_tests(const std::string& image)
+inline void memory_unit_tests(const std::string& image, bool direct)
 {
     PhysicalMemory memory(image);
+    memory.direct = direct;
 
     auto check = [](bool condition, const char* text) {
         if (!condition) {
@@ -228,7 +236,7 @@ inline void write_header(std::ostream& out)
         << "rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,"
         << "flags,eip,cs,cs_base,ds,ds_base,fetch,"
         << "commit,halted,unsupported,unsupported_byte,"
-        << "fetch_fault,data_fault,segment_fault,pending,"
+        << "fetch_fault,data_fault,segment_fault,divide_error,pending,"
         << "accepted,completed,writes,faults,cancelled,"
         << "ram201,ram202,ram203,ram204,ram301,ram302\n";
 }
@@ -267,6 +275,7 @@ inline void write_sample(
         << ',' << state.fetch_fault
         << ',' << state.data_fault
         << ',' << state.segment_fault
+        << ',' << state.divide_error
         << ',' << state.pending;
 
     const auto& stats = memory.statistics;
@@ -300,7 +309,11 @@ int run(
 
     initialize(memory.storage);
 
-    memory_unit_tests(config.image);
+    memory_unit_tests(config.image, memory.storage.direct);
+    if (config.mode != "benchmark") {
+        memory.journal.open(config.trace + ".bus");
+        if (!memory.journal) throw std::runtime_error("Cannot open bus journal");
+    }
 
     const bool trace_enabled =
         config.mode != "benchmark";
@@ -322,6 +335,16 @@ int run(
     std::uint64_t commits = 0;
 
     bool cancellation_exercised = false;
+#ifndef R3_HYBRID
+    // For trace tests, match the platform reset event at a 10 ns boundary.
+    const auto* test_kind = std::getenv("R3_TEST");
+    const auto* event_time = std::getenv("R3_RESET_PS");
+    const bool inject = config.mode == "trace" && test_kind &&
+                        std::string(test_kind) == "reset";
+    const auto reset_ps = inject && event_time ? std::stoull(event_time) : 0ULL;
+    if (inject && (!reset_ps || reset_ps % 10000 || config.boots != 1))
+        throw std::runtime_error("Invalid trace reset schedule");
+#endif
 
     PerformanceCounters performance;
     const auto initial_deltas = backend.delta_count();
@@ -343,6 +366,11 @@ int run(
              cycle < cycle_limit;
              ++cycle) {
             bool reset = cycle == 0;
+#ifdef R3_HYBRID
+            if (backend.platform_reset()) reset = true;
+#else
+            if (inject && cycle == reset_ps / 10000) reset = true;
+#endif
 
             if (config.mode == "cancel" &&
                 !cancellation_exercised &&
@@ -389,13 +417,17 @@ int run(
             );
             was_halted = sample.halted;
             was_stopped = sample.unsupported || sample.fetch_fault ||
-                          sample.data_fault || sample.segment_fault;
+                          sample.data_fault || sample.segment_fault || sample.divide_error;
 
             if (sample.commit) {
                 ++commits;
             }
 
             if (trace_enabled) {
+                // Check segment state on every trace edge.
+                if (sample.ss_selector || sample.ss_base != R3_EXPECT_SS_BASE || sample.ss_limit != 0xffff ||
+                    sample.ds_limit != 0xffff || sample.ds || sample.ds_base)
+                    throw std::runtime_error("Unexpected DS/SS state");
                 write_sample(
                     trace,
                     boot,
@@ -410,7 +442,7 @@ int run(
                 sample.unsupported ||
                 sample.fetch_fault ||
                 sample.data_fault ||
-                sample.segment_fault) {
+                sample.segment_fault || sample.divide_error) {
                 terminated = true;
                 break;
             }
@@ -423,6 +455,9 @@ int run(
         }
     }
 
+#ifdef R3_HYBRID
+    backend.flush();
+#endif
     const auto stop = std::chrono::steady_clock::now();
     performance.finish();
     performance.rtl_evaluations = backend.evaluation_count() - initial_evaluations;
@@ -433,6 +468,15 @@ int run(
             memory.statistics.rising_edges - initial_stats.rising_edges;
     }
 
+#ifdef R3_HYBRID
+    performance.kernel_entries = backend.entries();
+    performance.systemc_delta_cycles = backend.delta_count() - initial_deltas;
+#endif
+    if (trace_enabled) {
+        memory.journal.close();
+        if (!memory.journal) throw std::runtime_error("Journal failure");
+        memory.storage.snapshot(config.trace + ".ram");
+    }
     const double seconds =
         std::chrono::duration<double>(stop - start).count();
 
