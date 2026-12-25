@@ -67,48 +67,75 @@ def specialize(out, tools, model, header):
     boundary = min(p["offset"] for p in outputs)
     require(all(p["type"] == "output" or p["offset"] + (p["numBits"]+7)//8 <= boundary
                 for p in model["states"]), "Arc requires disjoint output storage")
-    # Never discard hidden storage in padding or a future model tail.
-    skip = set()
-    for p in outputs:
-        skip.update(range(p["offset"], p["offset"]+(p["numBits"]+7)//8))
-    copies = []
-    for i in range(size):
-        if i in skip:
-            continue
-        if copies and copies[-1][1] == i:
-            copies[-1][1] += 1
-        else:
-            copies.append([i, i+1])
+    # Keep each narrow register's LLVM type across load and store. Mixing
+    # i8 copies with i1/i4/i5 accesses prevents promotion to SSA. Gaps
+    # include Arc's private clock history and must round-trip unchanged.
+    # The single-byte private latch feeding the edge detector is optional.
+    # Specialize only on an actual zero byte in a private gap. A different
+    # lowering simply uses the unmodified history read.
+    import re
+    source = (out/"model.ll").read_text()
+    edge = re.search(
+        r"(%\d+) = getelementptr i8, ptr %0, i32 (\d+)\s+"
+        r"%\d+ = load i1, ptr \1, align 1\s+store i1 %\d+, ptr \1, align 1\s+"
+        r"%\d+ = xor i1 ", source.partition("define void @x86_bus16_eval(")[2])
+    history = int(edge[2]) if edge else None
+    incoming, outgoing = [], []
+    gaps = set()
+    cursor = 0
+    def transfer(offset, bits, kind):
+        if kind == "private":
+            gaps.update(range(offset, offset+bits//8))
+        dst, src = f"%state{offset}", f"%tmp{offset}"
+        incoming.extend([
+            f" {dst} = getelementptr i8, ptr %arg, i64 {offset}",
+            f" {src} = getelementptr i8, ptr %local, i64 {offset}"])
+        if kind != "output":
+            incoming.extend([f" %in{offset} = load i{bits}, ptr {dst}, align 1",
+                             f" store i{bits} %in{offset}, ptr {src}, align 1"])
+        if kind != "output":
+            outgoing.extend([f" %out{offset} = load i{bits}, ptr {src}, align 1",
+                             f" store i{bits} %out{offset}, ptr {dst}, align 1"])
+
+    for p in sorted(model["states"], key=lambda item: item["offset"]):
+        a, bits = p["offset"], p["numBits"]
+        require(cursor <= a and bits > 0 and p["type"] in ("register","input","output"),
+                f"Unsupported Arc storage {p}")
+        if cursor < a:
+            transfer(cursor, 8*(a-cursor), "private")
+        transfer(a, bits, p["type"])
+        cursor = a + (bits+7)//8
+    require(cursor <= size, "Arc state outside allocation")
+    if cursor < size:
+        transfer(cursor, 8*(size-cursor), "private")
+
+    if history not in gaps:
+        history = None
 
     layout, = (line for line in (out/"model.ll").read_text().splitlines()
                if line.startswith("target datalayout"))
-    ir = [layout, "declare void @x86_bus16_eval(ptr)",
-          "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)"]
-    ports = ["clk", "reset", "mem_rsp_valid"]
+    ir = [layout, "declare void @x86_bus16_eval(ptr)"]
     def field(key):
-        return fields["input" if key in ports else "register", key]
+        return fields["input" if key in ("clk","reset","mem_rsp_valid") else "register", key]
 
     def variant(name, level, constants):
-        # Only the low phase publishes outputs. No output is sampled between
-        # the rising edge and falling evaluation. All sequential state survives.
         ir.append(f"define void @r3_{name}(ptr %arg) noinline {{")
-        s = "%arg"
+        s = "%local" if level else "%arg"
         if level:
-            s = "%local"
-            ir.extend([f" %local = alloca [{size} x i8], align 16",
-                       f" call void @llvm.memcpy.p0.p0.i64(ptr %local, ptr %arg, i64 {size}, i1 false)"])
+            ir.append(f" %local = alloca [{size} x i8], align 16")
+            ir.extend(incoming)
+            if history is not None:
+                ir.extend([f" %prev = getelementptr i8, ptr %local, i64 {history}",
+                           " store i8 0, ptr %prev, align 1"])
         for i, (key, value) in enumerate(dict(clk=level, **constants).items()):
             p = field(key)
             bits = p["numBits"]
-            require(bits in (1, 4, 5, 48) and value < (1 << bits), f"Invalid phase key {key}")
+            require(0 <= value < (1 << bits), f"Invalid phase key {key}")
             ir.extend([f" %p{i} = getelementptr i8, ptr {s}, i64 {p['offset']}",
                        f" store i{bits} {value}, ptr %p{i}, align 1"])
         ir.append(f" call void @x86_bus16_eval(ptr {s}) alwaysinline")
         if level:
-            for a, b in copies:
-                ir.extend([f" %dst{a} = getelementptr i8, ptr %arg, i64 {a}",
-                           f" %src{a} = getelementptr i8, ptr %local, i64 {a}",
-                           f" call void @llvm.memcpy.p0.p0.i64(ptr %dst{a}, ptr %src{a}, i64 {b-a}, i1 false)"])
+            ir.extend(outgoing)
         ir.extend([" ret void", "}"])
         header.append(f'extern "C" void r3_{name}(std::uint8_t*);')
 
@@ -117,42 +144,51 @@ def specialize(out, tools, model, header):
     high = [
         ("wait", {**idle, "outstanding": 1, "mem_rsp_valid": 0}),
         ("fetch", {**idle, **empty}),
-        ("buffer_empty", empty),
         ("first_reply", {**idle, "byte_count": 1, "outstanding": 1}),
         ("first_issue", {**idle, "byte_count": 1, "outstanding": 0}),
         ("reply", {**idle, "outstanding": 1, "mem_rsp_valid": 1}),
         ("issue", {**idle, "outstanding": 0}),
     ]
-    low = [("settle_empty", empty),
+    low = [("settle_empty", {**empty, "system_unit/phase": 0}),
            ("settle_first", {**idle, "byte_count": 1}),
+           ("settle_idle", idle),
            ("settle", {})]
+
+    def guard(constants):
+        checks = []
+        for key, value in constants.items():
+            p = field(key)
+            for byte in range((p["numBits"]+7)//8):
+                checks.append(f"s[{p['offset']+byte}] == {(value >> (8*byte)) & 255}")
+        return " && ".join(checks)
+
     for level, variants in ((1, high), (0, low)):
         body = []
+        if level:
+            clk = field("clk")["offset"]
+            if history is not None:
+                body.append(f"    if (s[{history}]) {{ s[{clk}] = 1; return evaluate(s); }}")
+            variant("reset", 1, {"reset":1})
+            body.append(f'    if (s[{field("reset")["offset"]}] == 1) return r3_reset(s);')
+
+        # Firmware-independent state dispatch. All constants passed to LLVM
+        # are checked here, including both FSMs on event and system edges.
+        groups = [("system_unit/phase", "system" if level else "publish",
+                   {"reset":0, "events/state":0} if level else {}, 13)]
+        if level:
+            groups.append(("events/state", "event", {**empty, "reset":0, "system_unit/phase":0}, 12))
+        for key, prefix, common, count in groups:
+            index = field(key)["offset"]
+            extra = " && " + guard(common) if common else ""
+            body.append(f"    if (s[{index}]{extra}) {{")
+            body.append(f"        switch (s[{index}]) {{")
+            for code in range(1, count+1):
+                variant(f"{prefix}_{code}", level, {**common, key:code})
+                body.append(f"        case {code}: return r3_{prefix}_{code}(s);")
+            body.extend(["        }", "    }"])
         for name, conditions in variants:
-            # With an empty fetch buffer, specialize the four-bit delivery
-            # control register too. The transition logic stays entirely in RTL.
-            if name == "buffer_empty":
-                event = field("events/state")
-                require(event["numBits"] == 4, "Unexpected event state width")
-                start = field("instruction_bytes")["offset"]
-                count = field("byte_count")["offset"]
-                require(field("instruction_bytes")["numBits"] == 48, "Fetch buffer width")
-                body.append("    static constexpr std::uint8_t zero[6]{};")
-                reset = field("reset")["offset"]
-                body.append(f"    if (!s[{reset}] && !s[{count}] && !std::memcmp(s+{start}, zero, 6)) {{")
-                body.append(f'        switch (s[{event["offset"]}]) {{')
-                for code in range(1, 13):
-                    variant(f"event_{code}", 1, {"reset": 0, **empty, "events/state": code})
-                    body.append(f"        case {code}: return r3_event_{code}(s);")
-                body.extend(["        }", "    }"])
-                continue
             variant(name, level, conditions)
-            guards = []
-            for key, value in conditions.items():
-                p = field(key)
-                for byte in range((p["numBits"]+7)//8):
-                    guards.append(f"s[{p['offset']+byte}] == {(value >> (8*byte)) & 255}")
-            condition = "if (" + " && ".join(guards) + ") " if guards else ""
+            condition = f"if ({guard(conditions)}) " if conditions else ""
             body.append(f"    {condition}return r3_{name}(s);")
         if level:
             require(field("clk")["numBits"] == 1, "Unexpected clock width")
@@ -220,14 +256,23 @@ def emit(model, directory, prefix, cpu):
         opt_args = ["-inline-threshold=3000", "linked.bc"]
     run(out, "opt", tools/"opt", "-passes=default<O3>", "-verify-each", "-mcpu="+cpu,
         "-mtriple="+target, *opt_args, "-o", "optimized.bc")
+    if model == "core":
+        # Inlining leaves narrow allocas. Promote these after O3, then
+        # remove round trips through registers with unchanged values.
+        run(out, "promote", tools/"opt", "-verify-each", "-mcpu="+cpu,
+            "-mtriple="+target, "-memdep-block-scan-limit=10000",
+            "-gvn-scan-users-limit=10000", "-dse-memoryssa-scanlimit=2000",
+            "-dse-memoryssa-walklimit=2000", "-earlycse-mssa-optimization-cap=8000",
+            "-passes=function(mem2reg,sroa,early-cse<memssa>,dse,gvn,memcpyopt,"
+            "sroa,early-cse<memssa>,dse,simplifycfg)", "optimized.bc", "-o", "promoted.bc")
     run(out, "codegen", tools/"llc", "-O3", "-mcpu="+cpu, "-mtriple="+target,
-        "-relocation-model=pic", "-filetype=obj", "optimized.bc", "-o", "model.o")
+        "-relocation-model=pic", "-filetype=obj", ("promoted.bc" if model=="core" else "optimized.bc"), "-o", "model.o")
     (out/"ports.hpp").write_text("\n".join(header+["}", ""]))
 
 
-def build_drivers(out):
+def build_drivers(out, source=ROOT):
     for folder in ("rtl", "sim"):
-        shutil.copytree(ROOT / folder, out / folder,
+        shutil.copytree(source / folder, out / folder,
                         ignore=shutil.ignore_patterns("__pycache__", ".DS_Store"))
     build = out / "native"
     prefix = os.environ.get("SYSTEMC_PREFIX", Path.home() / ".local/rosetta3-systemc")
@@ -252,13 +297,18 @@ def build_drivers(out):
                 backend="Arcilator", status="PENDING")
 
 
-def validate(out, suite):
+def validate(out, suite, recovery=False):
     import integer_oracle
     import modrm_oracle
     import event_oracle
     require((platform.system(), platform.machine()) == ("Darwin", "arm64"),
             "Native macOS ARM64 required")
+    if recovery:
+        prior = prepare_recovery(out)
     report = build_drivers(out)
+    if recovery:
+        require(prior["toolchain"]==report["toolchain"], "Different compiler versions")
+        report["recovery"] = prior
     print("ARC NATIVE BUILD PASS", flush=True)
     report["suite"] = suite
     if suite != "native":
@@ -282,6 +332,8 @@ def validate(out, suite):
         complete_events(out, report)
         if suite=="system":
             system_campaign(out,report)
+    if recovery:
+        finish_recovery(out,report)
     report["status"] = "PASS"
     (out/"validation.json").write_text(json.dumps(report, indent=2)+"\n")
 
@@ -374,9 +426,13 @@ def simulate(out, driver, label, image, latency, options, boots=1, timed=False):
     env.update(R3_QUANTUM="256", R3_MEMORY="direct", R3_PROFILE=str(int(timed)),
                R3_RAM=str(out / (image + ".ram")))
     env.update({"R3_" + k: str(v) for k, v in options.items()})
+    binary = out/"native"/driver
+    if driver.startswith("old_"):
+        driver = driver.removeprefix("old_")
+        binary = out/"baseline"/"native"/driver
     if "IRQ_PS" in options and driver == "hybrid":
         env["R3_TEST"] = "irq"
-    log, _ = run(out, trace.stem, out / "native" / driver,
+    log, _ = run(out, trace.stem, binary,
                  "benchmark" if boots > 1 else "trace", out / (image + ".bin"),
                  trace, str(latency), str(boots), "1048576", env=env)
     result = metrics(log, "R3_OPT001")
@@ -407,7 +463,7 @@ def differential(out, results, latency, label, image, **options):
         initial.write_bytes(ram_fixture(out, image))
     evidence = dict(case=label, image=image, latency=latency, inputs=options)
     results.append(evidence)
-    for driver in DRIVERS:
+    for driver in profiles(out):
         path, counters = simulate(out, driver, tag, image, latency, options)
         files = [path, Path(str(path) + ".bus"), Path(str(path) + ".ram")]
         data = tuple(p.read_bytes() for p in files)
@@ -586,10 +642,10 @@ def complete_events(out, report):
             {f"{c['case']}_L{c['latency']}" for c in cases} == set(GOLDEN),
             "Incomplete R3-015 migration coverage")
     report["historical_matches"] = len(cases)
-    report["profiles"] = ["precision", "native", "untuned native", "hybrid direct_256"]
+    report["profiles"] = profiles(out)
     report["differential_cases"] = len(cases)
-    report["settled_comparisons"] = sum((len(DRIVERS)-1)*c["cycles"] for c in cases)
-    report["field_comparisons"] = sum((len(DRIVERS)-1)*c["cycles"]*c["fields"] for c in cases)
+    report["settled_comparisons"] = sum((len(profiles(out))-1)*c["cycles"] for c in cases)
+    report["field_comparisons"] = sum((len(profiles(out))-1)*c["cycles"]*c["fields"] for c in cases)
     print("ARC HISTORICAL AND PROFILE PARITY PASS", len(cases), flush=True)
     report["stage"] = "Arcilator clock phase optimization"
     (out/"historical.json" if report["suite"]=="system" else out/"correctness.json").write_text(json.dumps({**report, "status":"PASS"}, indent=2)+"\n")
@@ -606,7 +662,7 @@ def benchmark(out, cases, historical_comparison):
             case = checked[image, latency]
             for phase, boots in [("warmup", 500), *((f"run{i}", 10000) for i in range(1, 6)),
                                  ("sync", 1000)]:
-                for driver in (reversed(DRIVERS) if phase in ("run2", "run4") else DRIVERS):
+                for driver in (reversed(profiles(out)) if phase in ("run2", "run4") else profiles(out)):
                     if phase == "sync" and driver != "hybrid":
                         continue
                     _, result = simulate(out, driver, f"{phase}_{image}_L{latency}", image,
@@ -669,7 +725,7 @@ def system_campaign(out, report):
         initial = (out/(image+".ram")).read_bytes()
         options = {k:v for k,v in inject.items() if k!="EXPECT_CANCEL"}
         options["SYSTEM_TRACE"] = 1
-        for driver in DRIVERS:
+        for driver in profiles(out):
             path, counts = simulate(out, driver, label, image, latency, options)
             files = [path,Path(str(path)+".bus"),Path(str(path)+".ram")]
             data = tuple(f.read_bytes() for f in files)
@@ -722,7 +778,7 @@ def system_campaign(out, report):
                         STOP_RESET=1,EXPECT_CANCEL=0)
             if case in (0,1):
                 for trial in range(6):
-                    for driver in (DRIVERS if trial%2 else reversed(DRIVERS)):
+                    for driver in (profiles(out) if trial%2 else reversed(profiles(out))):
                         boots = 100 if trial==0 else 1000
                         _,stats = simulate(out,driver,f"{image}_L{latency}_trial{trial}",image,
                                            latency,{},boots)
@@ -730,16 +786,16 @@ def system_campaign(out, report):
                                 f"Changed system workload {image} {driver}")
                         if trial:
                             timing.append(dict(case=case,latency=latency,trial=trial,driver=driver,stats=stats))
-    require(len(records)==(36+12)*3 and len(timing)==120,"System coverage incomplete")
+    require(len(records)==(36+12)*3 and len(timing)==30*len(profiles(out)),"System coverage incomplete")
     (out/"system_performance.json").write_text(json.dumps(timing,indent=2)+"\n")
     report["system"] = dict(cases=len(records),firmware=manifest,
-                            settled_comparisons=sum(x["cycles"] for x in records)*(len(DRIVERS)-1),
-                            field_comparisons=sum(x["cycles"]*x["fields"] for x in records)*(len(DRIVERS)-1))
+                            settled_comparisons=sum(x["cycles"] for x in records)*(len(profiles(out))-1),
+                            field_comparisons=sum(x["cycles"]*x["fields"] for x in records)*(len(profiles(out))-1))
     totals = []
     for case in (0,1):
         for latency in (1,2,5):
             by_driver = {}
-            for driver in DRIVERS:
+            for driver in profiles(out):
                 values = [r["stats"]["commits_per_second"] for r in timing
                           if (r["case"],r["latency"],r["driver"])==(case,latency,driver)]
                 by_driver[driver] = values
@@ -758,8 +814,96 @@ def system_campaign(out, report):
     report["backend_config"] = dict(quantum=256,memory="direct",latencies=[1,2,5],
         host_commands="native/compile_commands.json", arc_flags="sim/validate.py:emit",
         paired_reference="untuned Arcilator standalone")
-    (out/"correctness.json").write_text(json.dumps({**report,"status":"PASS"},indent=2)+"\n")
+    if "recovery" not in report:
+        (out/"correctness.json").write_text(json.dumps({**report,"status":"PASS"},indent=2)+"\n")
 
+
+
+# Recovery pairs each tuned driver with the same host from the verified
+# R3-016 source snapshot. Keep the generic Arc reference separate.
+FROZEN = ROOT / "build/r3_016.1lprp924/results"
+PAIRED = ("precision","standalone","hybrid")
+
+
+def profiles(out):
+    if (out/"baseline").is_dir():
+        return tuple(d for name in PAIRED for d in (name,"old_"+name)) + ("reference",)
+    return DRIVERS
+
+
+def prepare_recovery(out):
+    previous = json.loads((FROZEN/"validation.json").read_text())
+    require(previous["status"]=="PASS" and previous["system"]["cases"]==144,
+            "Expected validated R3-016 snapshot")
+    for name, digest in previous["source_sha256"].items():
+        if name.startswith(("sim/","rtl/")):
+            require(hashlib.sha256((FROZEN/name).read_bytes()).hexdigest()==digest,
+                    "Changed baseline "+name)
+        if name!="sim/validate.py":
+            require(hashlib.sha256((ROOT/name).read_bytes()).hexdigest()==digest,
+                    "Recovery requires original R3-016 inputs: "+name)
+    baseline = out/"baseline"
+    baseline.mkdir()
+    print("Rebuilding validated R3-016 reference",flush=True)
+    prior = build_drivers(baseline, FROZEN)
+    return dict(snapshot=FROZEN.parent.name,build_seconds=prior["build_seconds"],
+                toolchain=prior["toolchain"])
+
+
+def finish_recovery(out, report):
+    def read(directory, name):
+        return json.loads((directory/(name+".json")).read_text())
+    archived = read(FROZEN,"system")
+    actual = read(out,"system")
+    require(len(actual)==len(archived)==144 and actual==archived,
+            "R3-016 system fingerprints, counters or inputs changed")
+    require(report["historical_matches"]==163 and report["system"]["cases"]==144,
+            "Incomplete recovery coverage")
+    raw = read(out,"performance")
+    system = read(out,"system_performance")
+    results = []
+    targets = ROOT/"build/arc.v9kbt4t7/results/throughput.json"
+    history = {(r["driver"],r["group"]):r["median_ips"]
+               for r in json.loads(targets.read_text())} if targets.exists() else {}
+
+    def summarize(driver, label, runs):
+        rates = {}
+        for name in (driver,"old_"+driver):
+            rates[name] = []
+            for trial in range(1,6):
+                stats = runs(name,trial)
+                require(stats and all(s["wall_seconds"]>0 for s in stats),label)
+                rates[name].append(sum(s["commits"] for s in stats)/sum(s["wall_seconds"] for s in stats))
+        new, old = rates[driver], rates["old_"+driver]
+        ratios = [n/o for n,o in zip(new,old)]
+        def mad(values):
+            m = median(values)
+            return median(abs(x-m) for x in values)
+        target = history.get((driver,label))
+        item = dict(driver=driver,workload=label,baseline_ips=median(old),candidate_ips=median(new),
+                    baseline_mad=mad(old),candidate_mad=mad(new),paired_ratios=ratios,
+                    median_ratio=median(ratios),ratio_mad=mad(ratios),r3_015_ips=target)
+        results.append(item)
+        print(f"{driver} {label}  {median(old):,.0f} -> {median(new):,.0f} IPS  "
+              f"{median(ratios):.3f}x R3-016 (ratio MAD {mad(ratios):.3f})"
+              + (f"  {median(new)/target:.1%} of R3-015" if target else ""),flush=True)
+
+    for driver in PAIRED:
+        for group in ("ordinary","events"):
+            summarize(driver,group,lambda name,i:[
+                r["counters"] for r in raw if (r["driver"],r["phase"],r["group"])==
+                (name,f"run{i}",group)])
+        for case in (0,1):
+            for latency in (1,2,5):
+                summarize(driver,f"PM{16<<case}_L{latency}",lambda name,i:[
+                    r["stats"] for r in system if (r["driver"],r["trial"],r["case"],r["latency"])==
+                    (name,i,case,latency)])
+    report["recovery"].update(system_fingerprints=len(actual),profiles=profiles(out),
+        baseline_object_bytes=(out/"baseline/native/core_arc/model.o").stat().st_size,
+        candidate_object_bytes=(out/"native/core_arc/model.o").stat().st_size)
+    report["stage"] = "R3-016A compiler recovery"
+    (out/"recovery.json").write_text(json.dumps(results,indent=2)+"\n")
+    (out/"correctness.json").write_text(json.dumps({**report,"status":"PASS"},indent=2)+"\n")
 
 def main():
     args = sys.argv[1:]
@@ -767,11 +911,12 @@ def main():
         return emit(*args[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", nargs="?", default="all", choices=("all", "native", "unit", "events"))
+    parser.add_argument("--r3-016a",action="store_true")
     parser.add_argument("--r3-016",action="store_true")
     parser.add_argument("--arc", "--r3-015", action="store_true")
     options = parser.parse_args(args)
     suite = "all" if options.arc else options.suite
-    if options.r3_016:
+    if options.r3_016 or options.r3_016a:
         require(not options.arc and options.suite=="all","Choose a single campaign")
         suite = "system"
     if suite in ("events", "all", "system"):
@@ -781,10 +926,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rosetta.", dir="/tmp") as temp:
         out = Path(temp) / "results"
         out.mkdir()
-        campaign = "r3_016." if suite=="system" else "arc."
+        campaign = "r3_016a." if options.r3_016a else "r3_016." if suite=="system" else "arc."
         prefix = campaign + "failed."
         try:
-            validate(out, suite)
+            validate(out, suite, options.r3_016a)
             prefix = campaign
         except BaseException:
             (out / "failure.txt").write_text(traceback.format_exc())
@@ -794,7 +939,7 @@ def main():
             shutil.move(str(out), str(target / "results"))
             print("Artifacts", target, flush=True)
     if suite=="system":
-        print("R3-016 VALIDATION PASS")
+        print("R3-016A CORRECTNESS PASS" if options.r3_016a else "R3-016 VALIDATION PASS")
         return
     print("ARCILATOR VALIDATION PASS" if suite in ("events", "all")
           else f"ARCILATOR {suite.upper()} PASS")
