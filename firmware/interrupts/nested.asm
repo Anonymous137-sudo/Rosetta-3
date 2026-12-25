@@ -1,0 +1,12 @@
+bits 16
+org 0xFFF0
+
+mov sp, 0x8000
+
+int 0x30
+
+mov dx, 0xABCD
+
+hlt
+
+times 16 - ($ - $$) db 0x90
