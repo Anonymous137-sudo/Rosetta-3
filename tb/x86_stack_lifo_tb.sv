@@ -27,6 +27,12 @@ module x86_stack_lifo_tb;
         .eip(ip), .cs_selector(cs), .cs_base(csb), .ds_selector(ds), .ds_base(dsb),
         .ds_limit(dsl), .ss_selector(ss), .ss_base(ssb), .ss_limit(ssl),
         .fetch_physical_address(fetch), .commit_pulse(commit), .halted(halt),
+        .irq_request(1'b0), .irq_vector(8'd0), .nmi_request(1'b0),
+        .irq_ack(), .nmi_ack(), .nmi_blocked(), .nmi_pending(),
+        .interrupt_shadow(), .idtr_base(), .idtr_limit(),
+        .event_kind(), .selected_vector(), .origin_ip(), .saved_ip(),
+        .delivery_state(), .entry_complete(), .iret_complete(),
+        .delivery_failure(), .failure_reason(),
         .unsupported_instruction(bad), .unsupported_byte(), .divide_error(), .transaction_pending(pending),
         .fetch_fault(ff), .data_fault(df), .segment_fault(sf));
 

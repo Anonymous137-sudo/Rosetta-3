@@ -12,6 +12,18 @@ module x86_retire16 #(
     input  logic              clk,
     input  logic              reset,
 
+    input  logic              event_apply,
+    input  logic              event_retire,
+
+    input  logic [15:0]       event_ip,
+    input  logic [15:0]       event_cs,
+    input  logic [15:0]       event_sp,
+    input  logic [15:0]       event_flags,
+
+    input  logic              control_commit,
+    input  logic [15:0]       control_flags,
+    input  logic [3:0]        control_length,
+
     input  logic              integer_commit,
     input  logic              integer_write_result,
     input  logic              integer_write_pair,
@@ -131,11 +143,46 @@ module x86_retire16 #(
 
             halted <= 1'b0;
             commit_pulse <= 1'b0;
-        end else begin
+                end else begin
             commit_pulse <= 1'b0;
 
-            if (!halted) begin
-                if (integer_commit) begin
+            if (event_apply) begin
+
+                registers[4][15:0] <= event_sp;
+
+                eip <= {16'd0, event_ip};
+
+                cs_selector <= event_cs;
+
+                cs_base <= {
+                    12'd0,
+                    event_cs,
+                    4'd0
+                };
+
+                flags <= event_flags;
+
+                halted <= 1'b0;
+
+                commit_pulse <= event_retire;
+
+            end else if (!halted) begin
+
+                if (control_commit) begin
+
+                    flags <= control_flags;
+
+                    eip <= {
+                        16'd0,
+                        (
+                            eip[15:0] +
+                            {12'd0, control_length}
+                        )
+                    };
+
+                    commit_pulse <= 1'b1;
+
+                end else if (integer_commit) begin
                     if (integer_write_pair) begin
                         registers[0][15:0] <= integer_result;
                         registers[2][15:0] <= integer_result_high;

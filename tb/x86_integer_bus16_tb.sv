@@ -116,6 +116,12 @@ module x86_integer_bus16_tb;
         .segment_fault(sf),
         .divide_error(de),
 
+        .irq_request(1'b0), .irq_vector(8'd0), .nmi_request(1'b0),
+        .irq_ack(), .nmi_ack(), .nmi_blocked(), .nmi_pending(),
+        .interrupt_shadow(), .idtr_base(), .idtr_limit(),
+        .event_kind(), .selected_vector(), .origin_ip(), .saved_ip(),
+        .delivery_state(), .entry_complete(), .iret_complete(),
+        .delivery_failure(), .failure_reason(),
         .transaction_pending(pending)
     );
 
@@ -361,6 +367,85 @@ module x86_integer_bus16_tb;
 
     endtask
 
+    task automatic verify_divide_delivery;
+
+        repeat (4) begin
+
+            if (!de)
+                $fatal(
+                    1,
+                    "Divide delivery disappeared"
+                );
+
+            if (commit)
+                $fatal(
+                    1,
+                    "Faulting DIV retired"
+                );
+
+            if (pending)
+                $fatal(
+                    1,
+                    "Unaccepted IVT request became pending"
+                );
+
+            if (dut.selected_vector !== 8'd0)
+                $fatal(
+                    1,
+                    "Incorrect divide-error vector"
+                );
+
+            if (dut.event_kind !== 3'd1)
+                $fatal(
+                    1,
+                    "Incorrect divide-error classification"
+                );
+
+            if (dut.origin_ip !== expected_ip[15:0] || dut.saved_ip !== expected_ip[15:0])
+                $fatal(
+                    1,
+                    "Divide error saved incorrect IP"
+                );
+
+            if (dut.delivery_failure)
+                $fatal(
+                    1,
+                    "Unexpected divide delivery failure"
+                );
+
+            if (request) begin
+
+                if (
+                    addr !== 32'h00000000 ||
+                    wr ||
+                    be !== 2'b11
+                )
+                    $fatal(
+                        1,
+                        "Malformed vector-zero IVT read"
+                    );
+
+            end
+
+            tick(0);
+            if (!request || ready || pending || wr || addr !== 32'd0 || be !== 2'b11)
+                $fatal(1, "Vector-zero read changed under backpressure");
+
+        end
+
+        if (
+            !request ||
+            addr !== 32'h00000000 ||
+            wr ||
+            be !== 2'b11
+        )
+            $fatal(
+                1,
+                "Missing vector-zero IVT request"
+            );
+
+    endtask
+
     task automatic verify_stopped;
 
         repeat (4) begin
@@ -495,7 +580,7 @@ module x86_integer_bus16_tb;
         )
             $fatal(1, "Divide by zero");
 
-        verify_stopped();
+        verify_divide_delivery();
 
         // -------------------------------------------------
         // Unsigned quotient overflow.
@@ -517,7 +602,7 @@ module x86_integer_bus16_tb;
         if (!de || commits != 1)
             $fatal(1, "Unsigned quotient overflow");
 
-        verify_stopped();
+        verify_divide_delivery();
 
         // -------------------------------------------------
         // Six-byte RMW.
@@ -727,7 +812,7 @@ module x86_integer_bus16_tb;
         if (!de || df || commits != 0)
             $fatal(1, "Memory divide error");
 
-        verify_stopped();
+        verify_divide_delivery();
 
         // -------------------------------------------------
         // A data fault must take priority over interpreting

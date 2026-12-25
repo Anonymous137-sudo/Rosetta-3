@@ -1,4 +1,6 @@
 module x86_bus16 #(
+    parameter logic [31:0] IDTR_RESET_BASE = 32'h00000000,
+    parameter logic [15:0] IDTR_RESET_LIMIT = 16'h03FF,
     parameter logic [15:0] CS_LIMIT = 16'hFFFF,
     parameter logic [63:0] GPR_RESET_VALUE = 64'd0,
     parameter logic [15:0] FLAGS_RESET_VALUE = 16'h0002,
@@ -12,6 +14,33 @@ module x86_bus16 #(
 ) (
     input  logic        clk,
     input  logic        reset,
+    input  logic        irq_request,
+    input  logic [7:0]  irq_vector,
+    input  logic        nmi_request,
+
+    output wire         irq_ack,
+    output wire         nmi_ack,
+
+    output wire         nmi_blocked,
+    output wire         nmi_pending,
+    output wire         interrupt_shadow,
+
+    output wire [31:0]  idtr_base,
+    output wire [15:0]  idtr_limit,
+
+    output wire [2:0]   event_kind,
+    output wire [7:0]   selected_vector,
+
+    output wire [15:0]  origin_ip,
+    output wire [15:0]  saved_ip,
+
+    output wire [3:0]   delivery_state,
+
+    output wire         entry_complete,
+    output wire         iret_complete,
+
+    output wire         delivery_failure,
+    output wire [3:0]   failure_reason,
 
     output wire         mem_req_valid,
     input  logic        mem_req_ready,
@@ -57,7 +86,7 @@ module x86_bus16 #(
     output logic        data_fault,
     output logic        segment_fault,
 
-    output logic        divide_error,
+    output wire         divide_error,
 
     output wire         transaction_pending
 );
@@ -137,6 +166,159 @@ module x86_bus16 #(
 
     logic outstanding;
 
+        wire event_busy;
+    wire event_accept;
+    wire event_pending;
+
+    wire event_request_valid;
+    wire [31:0] event_request_address;
+    wire event_request_write;
+    wire [15:0] event_request_wdata;
+    wire [1:0] event_request_be;
+
+    wire entry_apply;
+    wire iret_apply;
+
+    wire [15:0] event_target_ip;
+    wire [15:0] event_target_cs;
+    wire [15:0] event_target_sp;
+    wire [15:0] event_target_flags;
+
+    wire event_retire;
+
+    wire ordinary_request_valid;
+    wire [31:0] ordinary_request_address;
+    wire ordinary_request_write;
+    wire [15:0] ordinary_request_wdata;
+    wire [1:0] ordinary_request_be;
+
+    logic fetch_offered;
+
+    wire [7:0] event_opcode =
+        instruction_bytes[7:0];
+
+    wire event_byte_present =
+        byte_count != 4'd0;
+
+    wire is_int3 =
+        event_byte_present &&
+        event_opcode == 8'hCC;
+
+    wire is_int_imm =
+        event_byte_present &&
+        event_opcode == 8'hCD;
+
+    wire is_into =
+        event_byte_present &&
+        event_opcode == 8'hCE;
+
+    wire is_iret =
+        event_byte_present &&
+        event_opcode == 8'hCF;
+
+    wire is_cli =
+        event_byte_present &&
+        event_opcode == 8'hFA;
+
+    wire is_sti =
+        event_byte_present &&
+        event_opcode == 8'hFB;
+
+    wire is_escape =
+        event_byte_present &&
+        event_opcode == 8'h0F;
+
+    wire is_ud2 =
+        is_escape &&
+        byte_count == 4'd2 &&
+        instruction_bytes[15:8] == 8'h0B;
+
+    wire event_opcode_recognized =
+        is_int3 ||
+        is_int_imm ||
+        is_into ||
+        is_iret ||
+        is_cli ||
+        is_sti ||
+        is_escape;
+
+    wire event_needs_second_byte =
+        (is_int_imm || is_escape) &&
+        byte_count == 4'd1;
+
+    wire event_invalid_escape =
+        is_escape &&
+        byte_count == 4'd2 &&
+        !is_ud2;
+
+    wire event_instruction_complete =
+        event_opcode_recognized &&
+        !event_needs_second_byte &&
+        !event_invalid_escape;
+
+    wire terminal_diagnostic =
+        unsupported_instruction ||
+        fetch_fault ||
+        data_fault ||
+        segment_fault ||
+        delivery_failure;
+
+    wire event_instruction_ready =
+        !reset &&
+        !halted &&
+        !terminal_diagnostic &&
+        !event_busy &&
+        !outstanding &&
+        event_instruction_complete;
+
+    wire software_request =
+        event_instruction_ready &&
+        (
+            is_int3 ||
+            is_int_imm ||
+            (is_into && flags[11])
+        );
+
+    wire software_trap =
+        is_int3 || is_into;
+
+    wire [7:0] software_vector =
+        is_int3 ? 8'd3 :
+        is_into ? 8'd4 :
+        instruction_bytes[15:8];
+
+    wire [15:0] software_return_ip =
+        eip[15:0] +
+        (is_int_imm ? 16'd2 : 16'd1);
+
+    wire iret_request =
+        event_instruction_ready && is_iret;
+
+    wire invalid_opcode_fault =
+        event_instruction_ready && is_ud2;
+
+    wire control_commit =
+        event_instruction_ready &&
+        (
+            is_cli ||
+            is_sti ||
+            (is_into && !flags[11])
+        );
+
+    wire [15:0] control_flags =
+        is_cli ? (flags & 16'hFDFF) :
+        is_sti ? (flags | 16'h0200) :
+        flags;
+
+    wire architectural_boundary =
+        !reset &&
+        !terminal_diagnostic &&
+        !event_busy &&
+        !outstanding &&
+        !fetch_offered &&
+        !rmw_pending &&
+        byte_count == 4'd0;
+
     wire decoded;
     wire need_more_bytes;
     wire unsupported_opcode;
@@ -160,11 +342,8 @@ module x86_bus16 #(
 
     assign stopped =
         halted ||
-        unsupported_instruction ||
-        fetch_fault ||
-        data_fault ||
-        segment_fault ||
-        divide_error;
+        terminal_diagnostic ||
+        event_busy;
 
     x86_modrm16 modrm (
         .bytes(instruction_bytes[31:0]), .count(byte_count), .recognized(mr),
@@ -185,19 +364,48 @@ module x86_bus16 #(
         .uses_ss(uses_ss)
     );
 
-    assign decoded =
-        integer_recognized ? integer_complete :
-        flow ? flow_complete : (stack_op || (mr ? complete : legacy_decoded));
+        assign decoded =
+        event_opcode_recognized
+        ? 1'b0
+        : integer_recognized
+        ? integer_complete
+        : flow
+        ? flow_complete
+        : (
+            stack_op ||
+            (mr ? complete : legacy_decoded)
+        );
+
     assign need_more_bytes =
-        integer_recognized ? (!integer_complete && !integer_invalid) :
-        flow ? !flow_complete : (!stack_op && (mr ? !complete : legacy_more));
+        event_opcode_recognized
+        ? event_needs_second_byte
+        : integer_recognized
+        ? (!integer_complete && !integer_invalid)
+        : flow
+        ? !flow_complete
+        : (
+            !stack_op &&
+            (mr ? !complete : legacy_more)
+        );
+
     assign unsupported_opcode =
-        integer_recognized ? integer_invalid :
-        !flow && !stack_op && !mr && legacy_bad;
+        event_opcode_recognized
+        ? event_invalid_escape
+        : integer_recognized
+        ? integer_invalid
+        : !flow && !stack_op && !mr && legacy_bad;
+
     assign memory_instruction =
-        integer_recognized ? integer_memory :
-        stack_access ||
-        (mr ? (load || store) : (is_load_ax || is_store_ax));
+        event_opcode_recognized
+        ? 1'b0
+        : integer_recognized
+        ? integer_memory
+        : stack_access ||
+          (
+              mr
+              ? (load || store)
+              : (is_load_ax || is_store_ax)
+          );
     // Validate each acquired byte before issuing the fetch. The IP wraps
     // between instructions, never between bytes of a single instruction.
     wire [16:0] fetch_offset = {1'b0,eip[15:0]} + {13'd0,byte_count};
@@ -219,38 +427,86 @@ module x86_bus16 #(
         .memory_offset(memory_offset)
     );
 
-    assign mem_req_valid =
+        assign ordinary_request_valid =
         !reset &&
         !stopped &&
         !outstanding &&
         !segment_violation &&
-        ((need_more_bytes && byte_count < BUFFER_BYTES) || memory_instruction);
+        (
+            (
+                need_more_bytes &&
+                byte_count < BUFFER_BYTES
+            ) ||
+            memory_instruction
+        );
 
-    assign mem_req_address =
+    assign ordinary_request_address =
         memory_instruction
         ? segment_base + {16'd0, offset}
         : fetch_physical_address + {28'd0, byte_count};
 
-    assign mem_req_write =
-        integer_recognized ? (integer_memory && rmw_pending) :
-        push_word || (!stack_access && memory_instruction && (mr ? store : is_store_ax));
+    assign ordinary_request_write =
+        integer_recognized
+        ? (integer_memory && rmw_pending)
+        : push_word ||
+          (
+              !stack_access &&
+              memory_instruction &&
+              (mr ? store : is_store_ax)
+          );
 
-    assign mem_req_wdata =
-        integer_recognized ? (rmw_pending ? rmw_result : 16'd0) :
-        near_call ? fallthrough :
-        stack_push ? gpr[stack_index][15:0] :
-        mem_req_write ? (mr ? gpr[src][15:0] : rax[15:0]) : 16'h0000;
+    assign ordinary_request_wdata =
+        integer_recognized
+        ? (rmw_pending ? rmw_result : 16'd0)
+        : near_call
+        ? fallthrough
+        : stack_push
+        ? gpr[stack_index][15:0]
+        : ordinary_request_write
+        ? (mr ? gpr[src][15:0] : rax[15:0])
+        : 16'd0;
 
-    assign mem_req_be =
+    assign ordinary_request_be =
         memory_instruction ? 2'b11 : 2'b01;
 
+    assign mem_req_valid =
+        event_busy
+        ? event_request_valid
+        : ordinary_request_valid && !event_accept;
+
+    assign mem_req_address =
+        event_busy
+        ? event_request_address
+        : ordinary_request_address;
+
+    assign mem_req_write =
+        event_busy
+        ? event_request_write
+        : ordinary_request_write;
+
+    assign mem_req_wdata =
+        event_busy
+        ? event_request_wdata
+        : ordinary_request_wdata;
+
+    assign mem_req_be =
+        event_busy
+        ? event_request_be
+        : ordinary_request_be;
+
     assign request_accepted =
-        mem_req_valid && mem_req_ready;
+        !event_busy &&
+        mem_req_valid &&
+        mem_req_ready;
 
     assign response_accepted =
-        !reset && outstanding && mem_rsp_valid;
+        !reset &&
+        !event_busy &&
+        outstanding &&
+        mem_rsp_valid;
 
-    assign transaction_pending = outstanding;
+    assign transaction_pending =
+        outstanding || event_pending;
 
     assign execute_request =
         !reset &&
@@ -373,6 +629,121 @@ module x86_bus16 #(
         (int_enable && !int_fault && !begin_rmw) ||
         int_write;
 
+        wire synchronous_fault =
+        int_fault || invalid_opcode_fault;
+
+    wire [7:0] synchronous_vector =
+        int_fault ? 8'd0 : 8'd6;
+
+    wire ordinary_commit_now =
+        integer_commit ||
+        (
+            execute_request &&
+            !integer_recognized
+        ) ||
+        (
+            memory_complete &&
+            !integer_recognized
+        ) ||
+        control_commit;
+
+    assign divide_error =
+        event_busy &&
+        event_kind == 3'd1 &&
+        selected_vector == 8'd0;
+
+    x86_event16 #(
+        .IDTR_RESET_BASE(IDTR_RESET_BASE),
+        .IDTR_RESET_LIMIT(IDTR_RESET_LIMIT)
+    ) events (
+        .clk(clk),
+        .reset(reset),
+
+        .boundary(architectural_boundary),
+        .ordinary_commit(ordinary_commit_now),
+        .stopped(terminal_diagnostic),
+
+        .irq_request(irq_request),
+        .irq_vector(irq_vector),
+        .nmi_request(nmi_request),
+
+        .fault_request(synchronous_fault),
+        .fault_vector(synchronous_vector),
+
+        .software_request(software_request),
+        .software_trap(software_trap),
+        .software_vector(software_vector),
+        .software_return_ip(software_return_ip),
+
+        .iret_request(iret_request),
+
+        .sti_commit(
+            control_commit && is_sti
+        ),
+
+        .current_ip(eip[15:0]),
+        .current_cs(cs_selector),
+        .current_flags(flags),
+        .current_sp(rsp[15:0]),
+
+        .ss_base(ss_base),
+        .ss_limit(ss_limit),
+        .cs_limit(CS_LIMIT),
+
+        .request_valid(event_request_valid),
+        .request_ready(mem_req_ready),
+
+        .request_address(event_request_address),
+        .request_write(event_request_write),
+        .request_wdata(event_request_wdata),
+        .request_be(event_request_be),
+
+        .response_valid(
+            event_busy && mem_rsp_valid
+        ),
+
+        .response_fault(mem_rsp_fault),
+        .response_rdata(mem_rsp_rdata),
+
+        .busy(event_busy),
+        .transaction_pending(event_pending),
+        .accept_event(event_accept),
+
+        .irq_ack(irq_ack),
+        .nmi_ack(nmi_ack),
+
+        .nmi_blocked(nmi_blocked),
+        .nmi_pending(nmi_pending),
+        .interrupt_shadow(interrupt_shadow),
+
+        .entry_apply(entry_apply),
+        .iret_apply(iret_apply),
+
+        .target_ip(event_target_ip),
+        .target_cs(event_target_cs),
+        .target_flags(event_target_flags),
+        .target_sp(event_target_sp),
+
+        .retire_event_instruction(event_retire),
+
+        .idtr_base(idtr_base),
+        .idtr_limit(idtr_limit),
+
+        .event_kind(event_kind),
+        .selected_vector(selected_vector),
+
+        .origin_ip(origin_ip),
+        .saved_ip(saved_ip),
+
+        .delivery_state(delivery_state),
+
+        .entry_complete(entry_complete),
+        .iret_complete(iret_complete),
+
+        .delivery_failure(delivery_failure),
+        .failure_reason(failure_reason)
+    );    
+
     x86_retire16 #(
         .GPR_RESET_VALUE(GPR_RESET_VALUE),
         .FLAGS_RESET_VALUE(FLAGS_RESET_VALUE),
@@ -383,6 +754,21 @@ module x86_bus16 #(
     ) execution (
         .clk(clk),
         .reset(reset),
+
+        .event_apply(
+            entry_apply || iret_apply
+        ),
+
+        .event_retire(event_retire),
+
+        .event_ip(event_target_ip),
+        .event_cs(event_target_cs),
+        .event_sp(event_target_sp),
+        .event_flags(event_target_flags),
+
+        .control_commit(control_commit),
+        .control_flags(control_flags),
+        .control_length(4'd1),
 
         .integer_commit(integer_commit),
 
@@ -453,12 +839,15 @@ module x86_bus16 #(
     assign rsi = gpr[6];
     assign rdi = gpr[7];
 
-    always_ff @(posedge clk) begin
+         always_ff @(posedge clk) begin
+
         if (reset) begin
+
             instruction_bytes <= 48'd0;
             byte_count <= 4'd0;
 
             outstanding <= 1'b0;
+            fetch_offered <= 1'b0;
 
             unsupported_instruction <= 1'b0;
             unsupported_byte <= 8'd0;
@@ -466,68 +855,137 @@ module x86_bus16 #(
             fetch_fault <= 1'b0;
             data_fault <= 1'b0;
             segment_fault <= 1'b0;
-            divide_error <= 1'b0;
 
             rmw_pending <= 1'b0;
             rmw_result <= 16'd0;
             rmw_flags <= 16'd0;
+
+        end else if (event_accept) begin
+
+            // A synchronous fault may consume a qualified
+            // memory response on this same edge.
+
+            instruction_bytes <= 48'd0;
+            byte_count <= 4'd0;
+
+            outstanding <= 1'b0;
+            fetch_offered <= 1'b0;
+
+            rmw_pending <= 1'b0;
+            rmw_result <= 16'd0;
+            rmw_flags <= 16'd0;
+
+        end else if (entry_apply || iret_apply) begin
+
+            instruction_bytes <= 48'd0;
+            byte_count <= 4'd0;
+
+            outstanding <= 1'b0;
+            fetch_offered <= 1'b0;
+
+            rmw_pending <= 1'b0;
+            rmw_result <= 16'd0;
+            rmw_flags <= 16'd0;
+
         end else if (!stopped) begin
-            if (request_accepted)
+
+            if (
+                ordinary_request_valid &&
+                !memory_instruction &&
+                !mem_req_ready
+            )
+                fetch_offered <= 1'b1;
+
+            if (request_accepted) begin
+
                 outstanding <= 1'b1;
+                fetch_offered <= 1'b0;
 
-            if (int_fault) begin
-                outstanding <= 1'b0;
-                divide_error <= 1'b1;
+            end
 
-                rmw_pending <= 1'b0;
-                rmw_result <= 16'd0;
-                rmw_flags <= 16'd0;
+            if (response_accepted) begin
 
-            end else if (response_accepted) begin
                 outstanding <= 1'b0;
 
                 rmw_pending <= begin_rmw;
 
                 rmw_result <=
-                    begin_rmw ? integer_result : 16'd0;
+                    begin_rmw
+                    ? integer_result
+                    : 16'd0;
 
                 rmw_flags <=
-                    begin_rmw ? integer_flags : 16'd0;
+                    begin_rmw
+                    ? integer_flags
+                    : 16'd0;
 
                 if (mem_rsp_fault) begin
+
                     if (memory_instruction)
                         data_fault <= 1'b1;
                     else
                         fetch_fault <= 1'b1;
+
                 end else if (bad_return) begin
+
                     segment_fault <= 1'b1;
+
                 end else if (memory_instruction) begin
+
                     if (!begin_rmw) begin
+
                         instruction_bytes <= 48'd0;
                         byte_count <= 4'd0;
+
                     end
+
                 end else begin
+
                     if (byte_count < BUFFER_BYTES) begin
-                        instruction_bytes[{byte_count[2:0],3'b000} +: 8] <= mem_rsp_rdata[7:0];
+
+                        instruction_bytes[
+                            {byte_count[2:0], 3'b000} +: 8
+                        ] <= mem_rsp_rdata[7:0];
+
                         byte_count <= byte_count + 4'd1;
+
                     end else begin
+
                         fetch_fault <= 1'b1;
+
                     end
+
                 end
-            end else if (execute_request) begin
+
+            end else if (
+                execute_request ||
+                control_commit
+            ) begin
+
                 instruction_bytes <= 48'd0;
                 byte_count <= 4'd0;
+
             end else if (!outstanding) begin
-                if (unsupported_opcode || (need_more_bytes && byte_count == BUFFER_BYTES)) begin
+
+                if (
+                    unsupported_opcode ||
+                    (
+                        need_more_bytes &&
+                        byte_count == BUFFER_BYTES
+                    )
+                ) begin
+
                     unsupported_instruction <= 1'b1;
 
                     unsupported_byte <=
                         instruction_bytes[7:0];
+
                 end else if (segment_violation) begin
+
                     segment_fault <= 1'b1;
+
                 end
             end
         end
     end
-
 endmodule
