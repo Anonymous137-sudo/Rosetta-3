@@ -71,8 +71,8 @@ The intention is to build a technically credible foundation rather than announce
 - [x] Stack operations
 - [x] Branching and control flow
 - [x] Extended integer instruction support
-- [ ] Architectural exceptions and interrupts
-- [ ] Protected-mode execution
+- [x] Architectural exceptions and interrupts
+- [x] Protected-mode execution
 - [ ] Paging and memory management
 - [ ] Intel 64 long-mode execution
 - [ ] Floating-point and SIMD extensions
