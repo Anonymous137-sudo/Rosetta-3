@@ -6,6 +6,9 @@ module x86_event16 #(
     input logic     clk,
     input logic     reset,
 
+    input logic load_idtr, load_ss,
+    input logic [31:0] new_base,
+    input logic [15:0] new_limit,
     input logic     boundary,
     input logic     ordinary_commit,
     input logic     stopped,
@@ -56,7 +59,7 @@ module x86_event16 #(
 
     output logic        nmi_blocked,
     output logic        nmi_pending,
-    output logic        interrupt_shadow,
+    output logic        interrupt_shadow, ss_shadow,
 
     output wire         entry_apply,
     output wire         iret_apply,
@@ -148,7 +151,7 @@ module x86_event16 #(
 
     wire nmi_eligible =
         (nmi_pending || nmi_edge) &&
-        !nmi_blocked;
+        !nmi_blocked && !ss_shadow;
 
     wire irq_eligible =
         irq_request &&
@@ -389,6 +392,7 @@ module x86_event16 #(
             nmi_pending <= 1'b0;
             nmi_blocked <= 1'b0;
             interrupt_shadow <= 1'b0;
+            ss_shadow <= 0;
 
             idtr_base <= IDTR_RESET_BASE;
             idtr_limit <= IDTR_RESET_LIMIT;
@@ -429,10 +433,16 @@ module x86_event16 #(
             if (nmi_edge)
                 nmi_pending <= 1'b1;
 
+            if (ordinary_commit || accept_event) ss_shadow <= 0;
+            if (load_ss) ss_shadow <= 1;
             if (ordinary_commit)
                 interrupt_shadow <= 1'b0;
 
-            if (sti_commit && !current_flags[9])
+            if (load_idtr) begin
+                idtr_base <= new_base;
+                idtr_limit <= new_limit;
+            end
+            if ((sti_commit && !current_flags[9]) || load_ss)
                 interrupt_shadow <= 1'b1;
 
             if (request_accepted)

@@ -8,5 +8,6 @@ x86_integer16_pkg.sv
 x86_integer_decode16.sv
 x86_integer16.sv
 x86_event16.sv
+x86_system.sv
 x86_retire16.sv
 x86_bus16.sv

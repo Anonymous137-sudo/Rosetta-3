@@ -88,11 +88,92 @@ module x86_bus16 #(
 
     output wire         divide_error,
 
+    output wire [31:0] cr0,
+    output wire [31:0] cr2,
+    output wire [31:0] cr3,
+    output wire [31:0] cr4,
+    output wire [31:0] gdtr_base,
+    output wire [15:0] gdtr_limit,
+    output wire [31:0] cs_max,
+    output wire [31:0] ss_max,
+    output wire [31:0] ds_max,
+    output wire [11:0] cs_attr,
+    output wire [11:0] ss_attr,
+    output wire [11:0] ds_attr,
+    output wire       diagnostic,
+    output wire [7:0] exception_vector,
+    output wire [15:0] exception_code,
+    output wire [7:0] diagnostic_reason,
+    output wire [31:0] fault_ip,
+    output wire [1:0] cpl,
+    output wire       protected_mode,
+    output wire [15:0] es_selector,
+    output wire [31:0] es_base_addr,
+    output wire [31:0] es_limit,
+    output wire [11:0] es_rights,
+    output wire [15:0] fs_selector,
+    output wire [31:0] fs_base_addr,
+    output wire [31:0] fs_limit,
+    output wire [11:0] fs_rights,
+    output wire [15:0] gs_selector,
+    output wire [31:0] gs_base_addr,
+    output wire [31:0] gs_limit,
+    output wire [11:0] gs_rights,
+    output wire [15:0] ldtr_selector,
+    output wire [31:0] ldtr_base_addr,
+    output wire [31:0] ldtr_limit,
+    output wire [11:0] ldtr_rights,
+    output wire [15:0] tr_selector,
+    output wire [31:0] tr_base_addr,
+    output wire [31:0] tr_limit,
+    output wire [11:0] tr_rights,
     output wire         transaction_pending
 );
 
     import x86_integer16_pkg::*;
 
+    wire system_pkg::cache_t es;
+    assign es_selector = es.selector;
+    assign es_base_addr = es.base_addr;
+    assign es_limit = es.limit;
+    assign es_rights = es.rights;
+    wire system_pkg::cache_t fs;
+    assign fs_selector = fs.selector;
+    assign fs_base_addr = fs.base_addr;
+    assign fs_limit = fs.limit;
+    assign fs_rights = fs.rights;
+    wire system_pkg::cache_t gs;
+    assign gs_selector = gs.selector;
+    assign gs_base_addr = gs.base_addr;
+    assign gs_limit = gs.limit;
+    assign gs_rights = gs.rights;
+    wire system_pkg::cache_t ldtr;
+    assign ldtr_selector = ldtr.selector;
+    assign ldtr_base_addr = ldtr.base_addr;
+    assign ldtr_limit = ldtr.limit;
+    assign ldtr_rights = ldtr.rights;
+    wire system_pkg::cache_t tr;
+    assign tr_selector = tr.selector;
+    assign tr_base_addr = tr.base_addr;
+    assign tr_limit = tr.limit;
+    assign tr_rights = tr.rights;
+
+    wire system_pkg::update_t change;
+    wire sys_active, sys_pending, sys_request, sys_write, sys_apply, sys_failed, sys_idt;
+    wire [31:0] sys_addr, new_base;
+    wire [15:0] sys_data, new_limit, sys_err;
+    wire [1:0] sys_be;
+    wire [7:0] sys_vector, sys_reason;
+    logic pm_fault;
+    logic [7:0] pm_vector, pm_reason;
+    assign protected_mode = cr0[0];
+    assign cpl = 0;
+    wire real_ud = sys_failed && !protected_mode && sys_vector==6;
+    assign diagnostic = (sys_failed && !real_ud) || pm_fault;
+    assign exception_vector = sys_failed ? sys_vector : pm_vector;
+    assign exception_code = sys_failed ? sys_err : 16'd0;
+    assign fault_ip = diagnostic ? eip : 0;
+    assign diagnostic_reason = sys_failed ? sys_reason : pm_reason;
     logic [47:0] instruction_bytes;
 
     wire integer_recognized;
@@ -143,13 +224,6 @@ module x86_bus16 #(
         .taken(taken), .size(flow_size), .fallthrough(fallthrough),
         .target(destination), .cleanup(cleanup)
     );
-    // Borrow indicates a target above the inclusive limit.
-    function automatic logic outside_cs(input logic [15:0] address);
-        logic [16:0] remaining;
-        remaining = {1'b0,CS_LIMIT} - {1'b0,address};
-        return remaining[16];
-    endfunction
-
     // One-byte opcodes. The bus holds both opcode and source state
     // until the response edge, so no second SP or operand latch is needed.
     wire stack_op = byte_count == 4'd1 && instruction_bytes[7:4] == 4'h5;
@@ -162,12 +236,12 @@ module x86_bus16 #(
     wire [15:0] stack_offset = push_word ? next_sp : rsp[15:0];
     wire use_stack = stack_access || ((mr || integer_memory) && uses_ss);
     wire [31:0] segment_base = use_stack ? ss_base : ds_base;
-    wire [15:0] segment_limit = use_stack ? ss_limit : ds_limit;
+
 
     logic outstanding;
 
         wire event_busy;
-    wire event_accept;
+    wire event_accept, ss_shadow;
     wire event_pending;
 
     wire event_request_valid;
@@ -256,14 +330,21 @@ module x86_bus16 #(
         !event_needs_second_byte &&
         !event_invalid_escape;
 
+    wire sys_decode = (byte_count==1 &&
+        (cs_attr[10] || eip[31:16]!=0 || event_opcode inside {8'h66,8'h67,8'h8c,8'h8e,8'hea,8'h9a,8'hcb,8'hca})) ||
+        (byte_count==2 && is_escape && !is_ud2);
     wire terminal_diagnostic =
+        diagnostic ||
         unsupported_instruction ||
         fetch_fault ||
         data_fault ||
         segment_fault ||
         delivery_failure;
 
+    wire sys_start = sys_decode && !sys_active && !reset && !event_busy &&
+        !terminal_diagnostic && !outstanding && !halted;
     wire event_instruction_ready =
+        !sys_decode && !sys_active &&
         !reset &&
         !halted &&
         !terminal_diagnostic &&
@@ -340,7 +421,12 @@ module x86_bus16 #(
     wire execute_request;
     wire memory_complete;
 
+    wire pm_external = protected_mode && architectural_boundary &&
+        (((nmi_request || nmi_pending) && !nmi_blocked && !ss_shadow) ||
+            (irq_request && flags[9] && !interrupt_shadow));
+    wire bad_stack_size = ss_attr[10] && stack_access;
     assign stopped =
+        sys_decode || sys_active ||
         halted ||
         terminal_diagnostic ||
         event_busy;
@@ -408,13 +494,15 @@ module x86_bus16 #(
           );
     // Validate each acquired byte before issuing the fetch. The IP wraps
     // between instructions, never between bytes of a single instruction.
-    wire [16:0] fetch_offset = {1'b0,eip[15:0]} + {13'd0,byte_count};
-    wire bad_fetch = need_more_bytes && fetch_offset > {1'b0,CS_LIMIT};
-    wire bad_branch = flow_complete && !near_ret && outside_cs(destination);
+    wire [32:0] fetch_offset = {1'b0,eip} + {29'd0,byte_count};
+    wire bad_fetch = need_more_bytes && fetch_offset > {1'b0,cs_max};
+    wire bad_branch = flow_complete && !near_ret && ({16'd0,destination}>cs_max);
     wire bad_return = response_accepted && near_ret && !mem_rsp_fault &&
-                      outside_cs(mem_rsp_rdata);
+                      ({16'd0,mem_rsp_rdata}>cs_max);
     assign segment_violation = bad_fetch || bad_branch ||
-        (memory_instruction && ({1'b0,offset} + 17'd1 > {1'b0,segment_limit}));
+        (memory_instruction && !system_pkg::allowed(use_stack ? ss_attr : ds_attr,
+            use_stack ? ss_max : ds_max,{16'd0,offset},4'd2,
+            ordinary_request_write || (integer_memory && integer_memory_writeback)));
 
     x86_memory_decode16 acquisition_decoder (
         .instruction_bytes(instruction_bytes[23:0]),
@@ -431,7 +519,7 @@ module x86_bus16 #(
         !reset &&
         !stopped &&
         !outstanding &&
-        !segment_violation &&
+        !pm_external && !bad_stack_size && !segment_violation &&
         (
             (
                 need_more_bytes &&
@@ -470,31 +558,37 @@ module x86_bus16 #(
         memory_instruction ? 2'b11 : 2'b01;
 
     assign mem_req_valid =
+        sys_active ? sys_request :
         event_busy
         ? event_request_valid
         : ordinary_request_valid && !event_accept;
 
     assign mem_req_address =
+        sys_active ? sys_addr :
         event_busy
         ? event_request_address
         : ordinary_request_address;
 
     assign mem_req_write =
+        sys_active ? sys_write :
         event_busy
         ? event_request_write
         : ordinary_request_write;
 
     assign mem_req_wdata =
+        sys_active ? sys_data :
         event_busy
         ? event_request_wdata
         : ordinary_request_wdata;
 
     assign mem_req_be =
+        sys_active ? sys_be :
         event_busy
         ? event_request_be
         : ordinary_request_be;
 
     assign request_accepted =
+        !sys_active &&
         !event_busy &&
         mem_req_valid &&
         mem_req_ready;
@@ -506,7 +600,7 @@ module x86_bus16 #(
         mem_rsp_valid;
 
     assign transaction_pending =
-        outstanding || event_pending;
+        outstanding || event_pending || sys_pending;
 
     assign execute_request =
         !reset &&
@@ -630,7 +724,7 @@ module x86_bus16 #(
         int_write;
 
         wire synchronous_fault =
-        int_fault || invalid_opcode_fault;
+        int_fault || invalid_opcode_fault || real_ud;
 
     wire [7:0] synchronous_vector =
         int_fault ? 8'd0 : 8'd6;
@@ -652,6 +746,22 @@ module x86_bus16 #(
         event_kind == 3'd1 &&
         selected_vector == 8'd0;
 
+    x86_system #(.CS_LIMIT(CS_LIMIT),.SS_LIMIT(SS_RESET_LIMIT),.DS_LIMIT(DS_RESET_LIMIT))
+    system_unit (
+        .clk, .reset, .start(sys_start), .escape_pair(byte_count==2),
+        .initial_bytes(instruction_bytes[15:0]), .flags, .cs(cs_selector),
+        .ss(ss_selector), .ds(ds_selector), .idtr_limit, .ip(eip), .cs_base, .ss_base,
+        .ds_base, .idtr_base, .regs(gpr), .ready(mem_req_ready), .valid(mem_rsp_valid),
+        .fault(mem_rsp_fault), .rdata(mem_rsp_rdata), .active(sys_active),
+        .pending(sys_pending), .request(sys_request), .write_req(sys_write),
+        .address(sys_addr), .wdata(sys_data), .be(sys_be), .apply(sys_apply),
+        .load_idtr(sys_idt), .update(change), .cr0, .cr2, .cr3, .cr4,
+        .gdtr_base, .gdtr_limit, .cs_max, .ss_max, .ds_max, .cs_attr, .ss_attr,
+        .ds_attr, .es, .fs, .gs, .ldtr, .tr, .vector(sys_vector), .reason(sys_reason),
+        .error_code(sys_err), .failed(sys_failed), .table_base(new_base),
+        .table_limit(new_limit), .fault_taken(real_ud && event_accept), .real_cs_reload(entry_apply || iret_apply)
+    );
+
     x86_event16 #(
         .IDTR_RESET_BASE(IDTR_RESET_BASE),
         .IDTR_RESET_LIMIT(IDTR_RESET_LIMIT)
@@ -659,9 +769,11 @@ module x86_bus16 #(
         .clk(clk),
         .reset(reset),
 
-        .boundary(architectural_boundary),
-        .ordinary_commit(ordinary_commit_now),
-        .stopped(terminal_diagnostic),
+        .ss_shadow, .load_idtr(sys_idt), .new_base, .new_limit,
+        .load_ss(sys_apply && change.segment && change.index==2),
+        .boundary(architectural_boundary && !protected_mode),
+        .ordinary_commit(ordinary_commit_now || sys_apply),
+        .stopped(terminal_diagnostic || protected_mode),
 
         .irq_request(irq_request),
         .irq_vector(irq_vector),
@@ -755,6 +867,7 @@ module x86_bus16 #(
         .clk(clk),
         .reset(reset),
 
+        .system_apply(sys_apply), .change,
         .event_apply(
             entry_apply || iret_apply
         ),
@@ -860,6 +973,13 @@ module x86_bus16 #(
             rmw_result <= 16'd0;
             rmw_flags <= 16'd0;
 
+            pm_fault <= 0;
+            pm_vector <= 0;
+            pm_reason <= 0;
+        end else if (sys_apply) begin
+            instruction_bytes <= 0;
+            byte_count <= 0;
+            fetch_offered <= 0;
         end else if (event_accept) begin
 
             // A synchronous fault may consume a qualified
@@ -903,7 +1023,17 @@ module x86_bus16 #(
 
             end
 
-            if (response_accepted) begin
+            if (pm_external || bad_stack_size) begin
+                pm_fault <= 1;
+                pm_vector <= bad_stack_size ? 8'hff : ((nmi_request || nmi_pending) ? 8'd2 : irq_vector);
+                pm_reason <= bad_stack_size ? 8'd8 : 8'd21;
+            end else if (protected_mode && (synchronous_fault || software_request || iret_request)) begin
+                pm_fault <= 1;
+                pm_vector <= synchronous_fault ? synchronous_vector :
+                    (iret_request ? 8'hff : software_vector);
+                pm_reason <= 19;
+                outstanding <= 0;
+            end else if (response_accepted) begin
 
                 outstanding <= 1'b0;
 
@@ -928,7 +1058,11 @@ module x86_bus16 #(
 
                 end else if (bad_return) begin
 
-                    segment_fault <= 1'b1;
+                    if (protected_mode) begin
+                        pm_fault <= 1;
+                        pm_vector <= memory_instruction && use_stack && !bad_return ? 12 : 13;
+                        pm_reason <= 20;
+                    end else segment_fault <= 1'b1;
 
                 end else if (memory_instruction) begin
 
@@ -975,14 +1109,22 @@ module x86_bus16 #(
                     )
                 ) begin
 
-                    unsupported_instruction <= 1'b1;
+                    if (protected_mode) begin
+                        pm_fault <= 1;
+                        pm_vector <= 8'hff;
+                        pm_reason <= 12;
+                    end else unsupported_instruction <= 1'b1;
 
                     unsupported_byte <=
                         instruction_bytes[7:0];
 
                 end else if (segment_violation) begin
 
-                    segment_fault <= 1'b1;
+                    if (protected_mode) begin
+                        pm_fault <= 1;
+                        pm_vector <= memory_instruction && use_stack && !bad_return ? 12 : 13;
+                        pm_reason <= 20;
+                    end else segment_fault <= 1'b1;
 
                 end
             end

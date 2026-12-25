@@ -12,6 +12,8 @@ module x86_retire16 #(
     input  logic              clk,
     input  logic              reset,
 
+    input logic system_apply,
+    input system_pkg::update_t change,
     input  logic              event_apply,
     input  logic              event_retire,
 
@@ -146,7 +148,33 @@ module x86_retire16 #(
                 end else begin
             commit_pulse <= 1'b0;
 
-            if (event_apply) begin
+            if (system_apply) begin
+                commit_pulse <= 1;
+                eip <= change.ip;
+                flags <= change.flags;
+                halted <= change.stop;
+                if (change.wr) begin
+                    if (change.wide) registers[change.dst][31:0] <= change.data;
+                    else registers[change.dst][15:0] <= change.data[15:0];
+                end
+                if (change.segment) case (change.index)
+                    1: begin
+                        cs_selector <= change.cache.selector;
+                        cs_base <= change.cache.base_addr;
+                    end
+                    2: begin
+                        ss_selector <= change.cache.selector;
+                        ss_base <= change.cache.base_addr;
+                        ss_limit <= change.cache.limit[15:0];
+                    end
+                    3: begin
+                        ds_selector <= change.cache.selector;
+                        ds_base <= change.cache.base_addr;
+                        ds_limit <= change.cache.limit[15:0];
+                    end
+                    default: ;
+                endcase
+            end else if (event_apply) begin
 
                 registers[4][15:0] <= event_sp;
 
