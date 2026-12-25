@@ -69,8 +69,8 @@ The intention is to build a technically credible foundation rather than announce
 - [x] Hybrid execution infrastructure
 - [x] General ModR/M decoding and effective address generation
 - [x] Stack operations
-- [ ] Branching and control flow
-- [ ] Extended integer instruction support
+- [x] Branching and control flow
+- [x] Extended integer instruction support
 - [ ] Architectural exceptions and interrupts
 - [ ] Protected-mode execution
 - [ ] Paging and memory management
